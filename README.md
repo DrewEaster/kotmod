@@ -65,9 +65,9 @@ plugins {
 }
 
 dependencies {
-    implementation("io.github.dreweaster:kotmod:0.4.0")
-    implementation("io.github.dreweaster:kotmod-db-scheduler:0.4.0") // optional: the ready-made scheduler
-    // implementation("io.github.dreweaster:kotmod-sqldelight:0.4.0") // only if your app uses SQLDelight
+    implementation("io.github.dreweaster:kotmod:0.5.0")
+    implementation("io.github.dreweaster:kotmod-db-scheduler:0.5.0") // optional: the ready-made scheduler
+    // implementation("io.github.dreweaster:kotmod-sqldelight:0.5.0") // only if your app uses SQLDelight
 
     // Used directly by the code in this README:
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
