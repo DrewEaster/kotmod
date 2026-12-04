@@ -741,11 +741,12 @@ An `AggregateManager` can chain its aggregates: every event it writes carries a 
 it and a fingerprint of the aggregate's state after it, and every load checks the chain before it decides. Chaining
 is opt-in and changes nothing for a manager built without it.
 
-**What it catches.** On its own, chaining catches an event row that was edited or deleted, a gap in the
-sequence, state that no longer matches the last event, and plain corruption. A chain is only checked against
-itself, though: someone who can rewrite every later row consistently (or delete the newest events, winding the
-aggregate back) leaves a chain that still verifies. Only an **anchor** catches that. An anchor keeps the
-chain's head outside the database, so a rewritten or wound-back chain no longer matches it.
+**What it catches.** On its own, chaining catches an event row that was edited, a row deleted from the middle
+(it leaves a gap in the sequence), the newest events deleted without the state being rewound (the state no longer
+matches the last event), and plain corruption. A chain is only checked against itself, though. Someone who can
+rewrite every later row consistently, or who deletes the newest events and rewinds the state and version with
+them, leaves a valid, shorter chain that still verifies. Only an **anchor** catches that: it keeps the chain's
+head outside the database, so a rewritten or wound-back chain no longer matches it.
 
 Turn chaining on with `Chaining`. The state must be serializable, because its fingerprint is taken from its JSON
 (the quickstart's order states carry `@Serializable` for this):
@@ -772,8 +773,9 @@ With no `anchor`, the default `NoAnchor` is used and only the first kind of dama
 which events are worth anchoring (default: all of them); an event that isn't anchored is still in the chain, and
 the next anchored event commits to it.
 
-Use `verifiedState` when you read in order to decide something, and handle `ChainTamperedException`, which
-carries a `reason` (a `TamperReason`) and is never retried:
+Use `verifiedState` when you read in order to decide something. It returns `null` for an aggregate that doesn't
+exist, and throws `IllegalStateException` on a manager without chaining and inside an outer transaction. Handle
+`ChainTamperedException`, which carries a `reason` (a `TamperReason`) and is never retried:
 
 ```kotlin
 suspend fun shippedOrderForSure(
@@ -859,7 +861,7 @@ An implementation has to follow these rules:
   `IllegalStateException`, because there would be no link to carry the new state.
 - State must round-trip exactly: what the repository reads back after a save has to serialize to the same JSON as
   what was saved. If not, the write rolls back with `StateDoesNotRoundTripException` (never retried).
-- A chained command can't run inside an outer transaction (`jdbc.transaction Ellipsis`): the anchor can't be
+- A chained command can't run inside an outer transaction (`jdbc.transaction { … }`): the anchor can't be
   called while one is open. Calling it there fails with `IllegalStateException`.
 - Chained events' timestamps are stored truncated to microseconds, which is what Postgres keeps, so the stored
   value is the one the link was computed over.
