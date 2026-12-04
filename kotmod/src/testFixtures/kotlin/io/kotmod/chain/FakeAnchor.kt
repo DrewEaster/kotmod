@@ -8,10 +8,11 @@ import io.kotmod.ChainHeadMovedException
  * An in-memory [ChainAnchor] that follows an anchor's rules: [propose] only past the confirmed head (else
  * [ChainHeadMovedException]); several proposals for one sequence can be pending at once; [confirm] makes only a
  * pending proposal the confirmed head, moves it forward only, and drops every pending proposal at or before the
- * confirmed sequence.
+ * confirmed sequence; [withdraw] removes only that exact pending proposal, and keeps a record of it.
  *
- * It records every call in [calls], runs [onCall] at the start of every call, can be told to fail [propose] or
- * [confirm], and can hide a pending proposal from the next few [view] results.
+ * It records every call in [calls], every accepted proposal in [proposed] and every withdrawn one in [withdrawn],
+ * runs [onCall] at the start of every call, can be told to fail [propose], [confirm] or [withdraw], and can hide a
+ * pending proposal from the next few [view] results.
  *
  * It is safe to call from several threads at once: its state is read and changed only while holding its lock, and
  * [onCall] runs outside the lock so a hook may suspend.
@@ -32,6 +33,8 @@ class FakeAnchor : ChainAnchor {
 
     private val confirmedHeads = mutableMapOf<Key, ChainHead>()
     private val pendingHeads = mutableMapOf<Key, MutableList<ChainHead>>()
+    private val proposedHeads = mutableMapOf<Key, MutableList<ChainHead>>()
+    private val withdrawnHeads = mutableMapOf<Key, MutableList<ChainHead>>()
     private val hidden = mutableMapOf<ChainHead, Int>()
     private val recorded = mutableListOf<Call>()
 
@@ -47,6 +50,10 @@ class FakeAnchor : ChainAnchor {
     @Volatile
     var failConfirm: Throwable? = null
 
+    /** When set, [withdraw] throws it instead of withdrawing. */
+    @Volatile
+    var failWithdraw: Throwable? = null
+
     /** Every call made so far, in order. */
     val calls: List<Call> get() = synchronized(this) { recorded.toList() }
 
@@ -61,6 +68,18 @@ class FakeAnchor : ChainAnchor {
         type: AggregateType,
         id: AggregateId,
     ): List<ChainHead> = synchronized(this) { pendingHeads[Key(type, id)].orEmpty().toList() }
+
+    /** Every proposal of [type]/[id] the anchor accepted, in the order they were made. */
+    fun proposed(
+        type: AggregateType,
+        id: AggregateId,
+    ): List<ChainHead> = synchronized(this) { proposedHeads[Key(type, id)].orEmpty().toList() }
+
+    /** The proposals of [type]/[id] that were withdrawn while pending, in the order they were withdrawn. */
+    fun withdrawn(
+        type: AggregateType,
+        id: AggregateId,
+    ): List<ChainHead> = synchronized(this) { withdrawnHeads[Key(type, id)].orEmpty().toList() }
 
     /** Sets the confirmed head directly, without the rules (to set up a test). */
     fun setConfirmed(
@@ -106,6 +125,7 @@ class FakeAnchor : ChainAnchor {
             val confirmed = confirmedHeads[Key(type, id)]
             if (confirmed != null && head.sequence <= confirmed.sequence) throw ChainHeadMovedException(type, id, head.sequence)
             pendingHeads.getOrPut(Key(type, id)) { mutableListOf() } += head
+            proposedHeads.getOrPut(Key(type, id)) { mutableListOf() } += head
         }
     }
 
@@ -126,6 +146,20 @@ class FakeAnchor : ChainAnchor {
                 confirmedHeads[Key(type, id)] = head
             }
             pendingHeads[Key(type, id)]?.removeAll { it.sequence <= head.sequence }
+        }
+    }
+
+    override suspend fun withdraw(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) {
+        onCall("withdraw")
+        synchronized(this) {
+            recorded += Call("withdraw", type, id, head)
+            failWithdraw?.let { throw it }
+            // Only that exact pending proposal is removed; an unknown, withdrawn or confirmed head is left as it is.
+            if (pendingHeads[Key(type, id)]?.remove(head) == true) withdrawnHeads.getOrPut(Key(type, id)) { mutableListOf() } += head
         }
     }
 }

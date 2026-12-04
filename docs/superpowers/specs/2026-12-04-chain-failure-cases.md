@@ -2,7 +2,7 @@
 
 Written 4 Dec 2026 for the founder, against kotmod 0.5.0 as built on branch `hash-chain-0.5.0`, and against Tailscript's build 5 plan (`2026-12-03-post-quantum-build-5-chain.md`), which provides the real anchor (the signer).
 
-The database and the anchor are two stores with no shared transaction. This document walks through every point where a write or a read can fail or interleave with another, and says what state each one leaves and who repairs it. Four items at the end are open: one is a gap the dual write can't fully close, and three are things build 5's plan must change.
+The database and the anchor are two stores with no shared transaction. This document walks through every point where a write or a read can fail or interleave with another, and says what state each one leaves and who repairs it. Four items at the end were open: one is a gap the dual write can't fully close, and three are things build 5's plan must change. The founder has decided all four.
 
 ## The moving parts
 
@@ -14,6 +14,8 @@ The database and the anchor are two stores with no shared transaction. This docu
 4. **Commit.** One tight database transaction: the version check, state, events with their links, projections, command record.
 5. **Confirm.** Tell the anchor `(n, L(n))` is real. Best-effort: a failure is logged, the command still succeeds.
 
+If step 4 fails before its commit is issued (the version check, the round-trip check, a projection, any error inside the transaction), the write certainly did not commit, so kotmod **withdraws** `(n, L(n))` instead of confirming it. If the commit itself fails, or the command is cancelled while it runs, the write may have committed, so the proposal is left pending. Withdrawing is best-effort too: a failure is logged, and the command's own error propagates unchanged.
+
 **A verified read** (`verifiedState`, and step 1 of every write) reads the anchor first and the database second, then checks:
 - locally: every link recomputes, no gaps, the state's fingerprint matches the last event;
 - against the anchor: the confirmed head isn't past the database, the link at the confirmed head matches, every state change after the confirmed head is covered by an anchored event, and the last anchored event past the confirmed head is among the pending proposals.
@@ -22,9 +24,9 @@ If that pending proposal is found, the reader confirms it (the "heal").
 
 **The promises the anchor must keep** (in `ChainAnchor`'s KDoc). Everything below relies on them:
 - **A1.** A proposal is durably stored before `propose` returns, and any `view` that starts after that sees it (or a confirmed head at or past it).
-- **A2.** Pending proposals are never evicted or replaced; only a confirm at or past their sequence drops them.
+- **A2.** Pending proposals are never evicted or replaced; only a confirm at or past their sequence, or a withdraw of that exact head, drops them. A withdraw never touches the confirmed head, and the anchor keeps a record of what was withdrawn.
 - **A3.** Confirm only moves forward, is idempotent, and only confirms a head that was proposed.
-- **A4.** Only the main app can propose or confirm.
+- **A4.** Only the main app can propose, confirm or withdraw.
 
 ## Why the reader's tamper verdict is a proof, not a timing guess
 
@@ -41,9 +43,10 @@ If the head keeps moving (other writers keep committing), the reader starts its 
 | # | What fails | What's left behind | Outcome |
 |---|---|---|---|
 | W1 | Propose fails (signer down or unreachable) | Nothing | The command fails; nothing written. Holds and dispenses need the signer (the design accepts this). |
-| W2 | Propose is stored, but its answer is lost | A pending proposal at `n` that no event matches | The command fails; nothing written. The stale proposal is ignored by readers (they look only for proposals that match the database) and dropped by the next confirm at or past `n`. See G2. |
-| W3 | Propose OK, then the commit loses the version check (another writer took `n`) | A stale proposal, as W2 | An ordinary conflict: `handle` re-reads and retries. |
-| W4 | Propose OK, then the commit fails for another reason (database error, projection failure, crash before commit) | A stale proposal, as W2 | The command fails; nothing written. See G2. |
+| W2 | Propose is stored, but its answer is lost | A pending proposal at `n` that no event matches | The command fails; nothing written. kotmod doesn't know the proposal was stored, so it doesn't withdraw it. The stale proposal is ignored by readers (they look only for proposals that match the database) and dropped by the next confirm at or past `n`. Until then build 5's sweep sees it as unexplained (see G1). See G2. |
+| W3 | Propose OK, then the commit loses the version check (another writer took `n`) | Nothing: the proposal is withdrawn | An ordinary conflict: `handle` re-reads and retries. If the withdraw fails, a stale proposal is left, as W2. |
+| W4 | Propose OK, then the transaction fails before its commit (database error, projection failure, round-trip check) | Nothing: the proposal is withdrawn | The command fails; nothing written. If the withdraw fails, a stale proposal is left, as W2. |
+| W4a | Propose OK, then the commit itself fails, or the process dies before the commit finishes | A pending proposal at `n`, and either event `n` (it committed) or nothing | The outcome is unknown, so kotmod leaves the proposal pending. If it committed, this is W5 and the next read confirms it. If not, it's a stale proposal, as W2, and build 5's sweep alerts on it (see G1). Withdrawing here would be wrong: if the write did commit, the next reader would raise a false `ANCHORED_EVENT_NOT_PROPOSED`. |
 | **W5** | **Commit OK, then confirm fails or the process dies** | **The database holds `n`; the anchor's confirmed head is behind; `L(n)` is pending** | **The asked-about case; it has its own section below.** |
 | W6 | Confirm arrives late, after a later head was confirmed | Nothing | A no-op (A3). Before the fix, a late confirm could move the head backwards and cause a false alarm. |
 | W7 | Command raises no anchored event | No propose or confirm | A plain database write under the version check. kotmod refuses it up front (`IllegalStateException`) if it would change the state's fingerprint. |
@@ -103,7 +106,7 @@ None of them loses an accepted write, accepts a forged one, or leaves a chain th
 1. delete event `n` (and its command record);
 2. put the state back the way it was.
 
-The anchor's confirmed head is `n-1` and matches. A pending proposal at `n` with no event behind it looks exactly like W2 or W4 (a commit that failed), so nobody can tell it apart from a normal failure.
+The anchor's confirmed head is `n-1` and matches. A pending proposal at `n` with no event behind it looked exactly like W2 or W4 (a commit that failed), so nobody could tell it apart from a normal failure.
 
 This is the irreducible cost of two stores. It can be made small, but not zero.
 
@@ -114,6 +117,11 @@ The window exists only when a confirm is lost, and closes at the next read. If n
 - add a small task that asks the signer for proposals pending more than a minute and runs `verifiedState` on those aggregates, which heals them.
 
 That shrinks the window from "until someone next looks" to about a minute.
+
+*Decided (founder, 4 Dec 2026):*
+- kotmod's `ChainAnchor` gains `withdraw`. A writer withdraws its proposal whenever its write definitely did not commit (W3, W4), and the anchor keeps a record of withdrawn proposals.
+- Build 5's sweep alerts on an unexplained proposal: pending, never confirmed, never withdrawn, and with no event in the database. A deletion during W5's window then raises an alert.
+- What's left: a crash between propose and the end of the commit (W4a), a lost propose answer (W2), or a withdraw that failed, also leaves an unexplained proposal. Those are alerted for a person to look at, not silently ignored. They should be rare.
 
 **G2. A prescription can get permanently stuck.** Build 5's signer keeps at most 8 pending proposals per sequence and never deletes them. Only a confirm at or past `n` clears them, and that needs a commit at `n`. Suppose 8 commands in a row propose `n` and then fail to commit (W2 or W4), for example:
 - a projection insert refusing a reused hold id (build 5's decision 3 relies on that);

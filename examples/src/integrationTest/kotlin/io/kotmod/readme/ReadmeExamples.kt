@@ -197,6 +197,12 @@ interface HeadStore {
         key: String,
         head: ChainHead,
     )
+
+    /** Moves a pending head to a record of withdrawn ones; does nothing if it isn't pending. */
+    suspend fun withdrawPending(
+        key: String,
+        head: ChainHead,
+    )
 }
 
 class StoreAnchor(
@@ -222,6 +228,12 @@ class StoreAnchor(
         id: AggregateId,
         head: ChainHead,
     ) = store.confirmForward("${type.value}/${id.value}", head)
+
+    override suspend fun withdraw(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) = store.withdrawPending("${type.value}/${id.value}", head)
 }
 
 fun chainedOrders(

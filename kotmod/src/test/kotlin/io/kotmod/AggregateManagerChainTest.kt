@@ -35,6 +35,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class AggregateManagerChainTest {
@@ -58,13 +59,20 @@ class AggregateManagerChainTest {
         anchor: ChainAnchor = this.anchor,
         anchors: (OrderEvent) -> Boolean = { true },
         repository: Repository<Order> = repo,
-    ) = AggregateManager(kind, repository, backend, NoOrder, chaining = Chaining(orderStateSerializer, anchor, anchors))
+        projections: List<InlineProjection<OrderEvent>> = emptyList(),
+    ) = AggregateManager(kind, repository, backend, NoOrder, projections = projections, chaining = Chaining(orderStateSerializer, anchor, anchors))
 
     private fun version() = backend.metas[StubPersistenceBackend.Key(type, id)]?.version
 
     private fun head(sequence: Long) = ChainHead(sequence, backend.events.single { it.metadata.sequence == sequence }.chained!!.link)
 
     private fun stateHash(state: Order) = ChainLinks.stateHash(orderStateSerializer, state)
+
+    /** Asserts [actual] is [expected], or the copy of it that coroutines' stack-trace recovery makes. */
+    private fun assertPropagated(
+        expected: Throwable,
+        actual: Throwable,
+    ) = assertSame(expected, if (actual === expected) actual else actual.cause)
 
     private fun proposals() = anchor.calls.filter { it.name == "propose" }.map { it.head }
 
@@ -241,6 +249,92 @@ class AggregateManagerChainTest {
         }
 
     @Test
+    fun `a write that loses the version check withdraws its proposal, and the retry confirms`() =
+        runTest {
+            backend.conflictsToInject = 1
+
+            val result = orders.handle(id, PlaceOrder("book"))
+
+            assertEquals(CommandResult.Accepted(PendingOrder("book")), result)
+            val (lost, won) = proposals()
+            assertEquals(listOf(lost), anchor.withdrawn(type, id))
+            assertEquals(head(1), won)
+            assertEquals(head(1), anchor.confirmed(type, id))
+            assertEquals(emptyList(), anchor.pending(type, id))
+        }
+
+    @Test
+    fun `a failing projection withdraws the proposal and its failure propagates`() =
+        runTest {
+            val down = IllegalStateException("projection down")
+            orders = chained(projections = listOf(InlineProjection { _, _ -> throw down }))
+
+            assertPropagated(down, assertFailsWith<IllegalStateException> { orders.handle(id, PlaceOrder("book")) })
+
+            assertEquals(proposals(), anchor.withdrawn(type, id))
+            assertEquals(1, proposals().size)
+            assertEquals(emptyList(), anchor.pending(type, id))
+            assertNull(anchor.confirmed(type, id))
+            assertEquals(0, backend.transactionsCommitted)
+        }
+
+    @Test
+    fun `a failing repository withdraws the proposal and its failure propagates`() =
+        runTest {
+            val down = IllegalStateException("repository down")
+            orders =
+                chained(
+                    repository =
+                        object : StubRepository<Order>(backend) {
+                            override fun save(
+                                id: AggregateId,
+                                state: Order,
+                            ) = throw down
+                        },
+                )
+
+            assertPropagated(down, assertFailsWith<IllegalStateException> { orders.handle(id, PlaceOrder("book")) })
+
+            assertEquals(1, proposals().size)
+            assertEquals(proposals(), anchor.withdrawn(type, id))
+            assertEquals(emptyList(), anchor.pending(type, id))
+        }
+
+    @Test
+    fun `a failing commit leaves the proposal pending, since the write may have committed`() =
+        runTest {
+            val lost = IllegalStateException("connection lost at commit")
+            backend.failNextCommit = lost
+
+            assertPropagated(lost, assertFailsWith<IllegalStateException> { orders.handle(id, PlaceOrder("book")) })
+
+            assertEquals(1, proposals().size)
+            assertEquals(emptyList(), anchor.calls.filter { it.name == "withdraw" })
+            assertEquals(proposals(), anchor.pending(type, id))
+            assertNull(anchor.confirmed(type, id))
+        }
+
+    @Test
+    fun `a failing withdraw never replaces the write's own failure`() =
+        runTest {
+            anchor.failWithdraw = IllegalStateException("anchor down")
+            val down = IllegalStateException("projection down")
+            orders = chained(projections = listOf(InlineProjection { _, _ -> throw down }))
+
+            val failure = assertFailsWith<IllegalStateException> { orders.handle(id, PlaceOrder("book")) }
+
+            assertPropagated(down, failure)
+            assertEquals(0, down.suppressed.size)
+            assertEquals(proposals(), anchor.pending(type, id))
+
+            // A conflict is still retried.
+            orders = chained()
+            backend.conflictsToInject = 1
+            assertEquals(CommandResult.Accepted(PendingOrder("book")), orders.handle(id, PlaceOrder("book")))
+            assertEquals(head(1), anchor.confirmed(type, id))
+        }
+
+    @Test
     fun `a state that does not round-trip fails the write and stores nothing`() =
         runTest {
             val dropsReason =
@@ -258,6 +352,8 @@ class AggregateManagerChainTest {
             assertEquals(1, backend.commands.size)
             assertEquals(PendingOrder("book"), dropsReason.store[id])
             assertEquals(head(1), anchor.confirmed(type, id))
+            assertEquals(listOf(proposals().last()), anchor.withdrawn(type, id))
+            assertEquals(emptyList(), anchor.pending(type, id))
         }
 
     @Test

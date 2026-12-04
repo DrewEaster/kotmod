@@ -46,7 +46,9 @@ private val log = LoggerFactory.getLogger(AggregateManager::class.java)
  *   otherwise, before anything is proposed or written).
  * - **Write** links each new event to the one before and to the new state's fingerprint. Before the transaction, the
  *   head of the last new event that [Chaining.anchors] is proposed to the anchor; inside it, the saved state must
- *   read back with the same fingerprint ([StateDoesNotRoundTripException]); after it, the head is confirmed.
+ *   read back with the same fingerprint ([StateDoesNotRoundTripException]); after it, the head is confirmed. If the
+ *   transaction fails before its commit is issued, the head is withdrawn instead; if the commit itself fails, the
+ *   head stays pending, since the write may have committed.
  *
  * A chained manager never runs inside an outer transaction, so the anchor is never called with a transaction open.
  * [verifiedState] reads a chained aggregate's state, verified, for reads that decide something.
@@ -270,8 +272,24 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
                 write.anchoredHead?.let { chaining.anchor.propose(aggregateType, id, it) }
 
                 // Phase 3: Write — tight transaction
-                databaseWork(backend::isInTransaction) {
-                    backend.inTransaction { writeChained(chaining, id, commandId, snapshot.meta, outcome.state, write) }
+                // A failure raised by the body means the commit was never issued, so the proposal is withdrawn. A
+                // failure after the body returned (the commit itself, or a cancellation) leaves the outcome unknown:
+                // the write may have committed, so its proposal is left pending.
+                var bodyFailed = false
+                try {
+                    databaseWork(backend::isInTransaction) {
+                        backend.inTransaction {
+                            try {
+                                writeChained(chaining, id, commandId, snapshot.meta, outcome.state, write)
+                            } catch (e: Throwable) {
+                                bodyFailed = true
+                                throw e
+                            }
+                        }
+                    }
+                } catch (e: Throwable) {
+                    if (bodyFailed) write.anchoredHead?.let { withdrawBestEffort(chaining, id, it) }
+                    throw e
                 }
 
                 write.anchoredHead?.let { confirmBestEffort(chaining, id, it) }
@@ -373,6 +391,24 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
             throw e
         } catch (e: Exception) {
             log.warn("Confirming the chain head {} of {}/{} failed; the next read confirms it", head.sequence, aggregateType.value, id.value, e)
+        }
+    }
+
+    /**
+     * Withdraws a head whose write did not commit. A failure leaves it pending, where nothing matches it in the
+     * database; the caller's own failure propagates either way.
+     */
+    private suspend fun withdrawBestEffort(
+        chaining: Chaining<S, E>,
+        id: AggregateId,
+        head: ChainHead,
+    ) {
+        try {
+            chaining.anchor.withdraw(aggregateType, id, head)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("Withdrawing the chain head {} of {}/{} failed; it stays pending", head.sequence, aggregateType.value, id.value, e)
         }
     }
 

@@ -808,10 +808,12 @@ suspend fun shippedOrderForSure(
 `handle` verifies the chain too, before it decides. Reading the aggregate through the repository directly skips
 the check.
 
-**Writing an anchor.** `ChainAnchor` has three `suspend` functions. kotmod never calls them inside a database
+**Writing an anchor.** `ChainAnchor` has four `suspend` functions. kotmod never calls them inside a database
 transaction, so an implementation that blocks wraps itself in `withContext(Dispatchers.IO)`. A writer proposes the
 head of an anchored event before it commits and confirms it afterwards; a crash in between leaves a pending
-proposal, which is what makes a lost confirm recoverable. The anchor keeps, for each aggregate, a confirmed head
+proposal, which is what makes a lost confirm recoverable. When the write definitely did not commit (it failed
+before its commit was issued, a lost version check for example), the writer withdraws the proposal instead. When
+the commit itself fails, the write may have committed, so the proposal stays pending. The anchor keeps, for each aggregate, a confirmed head
 and a list of pending proposals (`AnchorView`). Here is one backed by a store of its own, such as another service
 or a separate database:
 
@@ -828,6 +830,12 @@ interface HeadStore {
 
     /** Makes a pending head past the confirmed one confirmed (never back), and drops pending heads at or before it. */
     suspend fun confirmForward(
+        key: String,
+        head: ChainHead,
+    )
+
+    /** Moves a pending head to a record of withdrawn ones; does nothing if it isn't pending. */
+    suspend fun withdrawPending(
         key: String,
         head: ChainHead,
     )
@@ -856,6 +864,12 @@ class StoreAnchor(
         id: AggregateId,
         head: ChainHead,
     ) = store.confirmForward("${type.value}/${id.value}", head)
+
+    override suspend fun withdraw(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) = store.withdrawPending("${type.value}/${id.value}", head)
 }
 ```
 
@@ -868,13 +882,18 @@ An implementation has to meet these requirements; kotmod's guarantees rest on th
    the confirmed head is already at or past the proposal's sequence (the manager treats that as a conflict and
    retries the command). Any other failure is any other exception: the command fails and nothing is written.
 3. **Pending proposals are kept.** A proposal is never evicted or replaced, except by a confirm at or past its
-   sequence. Several can be pending for one sequence, because a writer that lost a race leaves its proposal
+   sequence or by a withdraw of that exact head. Several can be pending for one sequence, because a writer that lost a race leaves its proposal
    behind. If you bound how many you keep and reach the bound, refuse the new proposal with an exception.
 4. **`confirm` is monotonic and idempotent**, and only makes a proposed (pending) head the confirmed one. At or
    before the confirmed head it is a no-op, apart from dropping the pending proposals at or before it. Never move
    the confirmed head backwards.
-5. **`view` and `confirm` are quick.** `view` runs on every chained load and `confirm` may run on a load, so keep
-   both bounded in time (a timeout of your own, for example).
+5. **`view`, `confirm` and `withdraw` are quick.** `view` runs on every chained load, `confirm` may run on a load
+   and `withdraw` runs when a write fails, so keep all three bounded in time (a timeout of your own, for example).
+6. **`withdraw` removes only that pending proposal.** It never removes or changes a confirmed head, and is a no-op
+   for a head that isn't pending (unknown, already withdrawn, or at or before the confirmed head), so it is
+   idempotent. Keep a record of what was withdrawn rather than forgetting it: a pending proposal that is never
+   confirmed, never withdrawn, and has no event in the database is then unexplained (a crash mid-write, or the
+   newest event deleted from the database before its confirm arrived), and you can alert on it.
 
 Reads help too: a reader that finds the database's last anchored event among the anchor's pending proposals
 confirms it, so a lost confirm heals itself. This is best-effort, and a failure doesn't fail the read.
@@ -920,8 +939,8 @@ Migrating a chained aggregate's state to a new shape is not supported in 0.5.0.
 **Cost and races.** A chained load reads the aggregate's events as well as its state and rehashes them, so it costs
 an extra query and a rehash that grows with the aggregate's history. A chained read takes a consistent snapshot
 (the aggregate's version is read before and after its events and state). Every chained load calls the anchor's
-`view` (and may call `confirm`, to heal a lost one); an anchored command calls `view`, `propose` and `confirm`, on
-top of its database work. Writers racing on one aggregate never raise a
+`view` (and may call `confirm`, to heal a lost one); an anchored command calls `view`, `propose` and `confirm` (or
+`withdraw`, when its write fails), on top of its database work. Writers racing on one aggregate never raise a
 false tamper alarm; they retry like any other conflict, and `maxConflictRetries` (default 5) is the budget. With
 many writers on one aggregate at once, raise it. That applies to unchained managers too.
 

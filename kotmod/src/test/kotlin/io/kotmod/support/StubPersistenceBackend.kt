@@ -39,6 +39,9 @@ class StubPersistenceBackend<E : DomainEvent> : DomainPersistenceBackend<E> {
     /** The next this-many `saveMeta` calls throw [OptimisticConcurrencyException], to simulate a concurrent writer. */
     var conflictsToInject = 0
 
+    /** When set, the next outermost commit throws it after its body has returned, and rolls back. */
+    var failNextCommit: Throwable? = null
+
     private val participants = mutableListOf<() -> () -> Unit>()
 
     /**
@@ -54,7 +57,13 @@ class StubPersistenceBackend<E : DomainEvent> : DomainPersistenceBackend<E> {
         val restores = if (transactionDepth == 1) listOf(snapshot()) + participants.map { it() } else emptyList()
         try {
             val result = block()
-            if (transactionDepth == 1) transactionsCommitted++
+            if (transactionDepth == 1) {
+                failNextCommit?.let {
+                    failNextCommit = null
+                    throw it
+                }
+                transactionsCommitted++
+            }
             return result
         } catch (e: Throwable) {
             // Roll back like a database: the outermost transaction's failure undoes everything it wrote.

@@ -23,8 +23,8 @@ data class AnchorView(
 
 /**
  * A record of chain heads kept outside the database, so that a chain rewritten consistently inside the database
- * is still caught. A writer proposes the head of an anchoring event before it commits, and confirms it after;
- * a reader confirms a pending proposal it finds in the database.
+ * is still caught. A writer proposes the head of an anchoring event before it commits, and confirms it after, or
+ * withdraws it when the write definitely did not commit; a reader confirms a pending proposal it finds in the database.
  *
  * kotmod calls these functions outside any database transaction. An implementation that blocks moves its own
  * work off the caller's thread (for example with `withContext(Dispatchers.IO)`).
@@ -35,12 +35,14 @@ data class AnchorView(
  * 2. [propose] returns only once the proposal is durably stored. It throws [io.kotmod.ChainHeadMovedException]
  *    only when the confirmed head is at or past the proposal's sequence; any other failure is another exception
  *    (the command fails and nothing is written).
- * 3. Pending proposals are never evicted or replaced, except by a [confirm] at or past their sequence. If the
- *    implementation bounds them and the bound is reached, it refuses the new proposal with an exception.
+ * 3. Pending proposals are never evicted or replaced, except by a [confirm] at or past their sequence or by a
+ *    [withdraw] of that exact head. If the implementation bounds them and the bound is reached, it refuses the new
+ *    proposal with an exception.
  * 4. [confirm] is monotonic and idempotent, and only makes a proposed (pending) head the confirmed one. At or before
  *    the confirmed head it is a no-op, apart from dropping the pending proposals at or before it.
- * 5. [view] runs on every chained load and [confirm] may run on a load (to heal a lost confirm), so both are
- *    bounded in time.
+ * 5. [view] runs on every chained load, [confirm] may run on a load (to heal a lost confirm) and [withdraw] runs
+ *    when a write fails, so all three are bounded in time.
+ * 6. [withdraw] never removes or changes a confirmed head.
  *
  * Migration hazards: plugging an anchor into aggregates that already have anchored events, or widening
  * [Chaining.anchors], makes those aggregates fail with [TamperReason.ANCHORED_EVENT_NOT_PROPOSED] unless the anchor
@@ -81,11 +83,29 @@ interface ChainAnchor {
         id: AggregateId,
         head: ChainHead,
     )
+
+    /**
+     * Removes [head] from the pending proposals of [type]/[id]. kotmod calls it only for a proposal whose write it
+     * knows did not commit; a write whose outcome is unknown (the commit itself failed) leaves its proposal pending.
+     *
+     * A no-op when [head] isn't pending: unknown, already withdrawn, or at or before the confirmed head. It is
+     * idempotent and never touches the confirmed head.
+     *
+     * Implementations should keep a record of withdrawn proposals rather than forget them. Then a pending proposal
+     * that is never confirmed, never withdrawn, and has no event in the database is unexplained (a crash between
+     * propose and the end of the commit, or an anchored event deleted from the database before its confirm), and
+     * the anchor's owner can alert on it.
+     */
+    suspend fun withdraw(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    )
 }
 
 /**
  * No anchor: chains are checked only against themselves. A chain rewritten consistently inside the database is
- * not caught. [view] holds nothing; [propose] and [confirm] do nothing.
+ * not caught. [view] holds nothing; [propose], [confirm] and [withdraw] do nothing.
  */
 object NoAnchor : ChainAnchor {
     override suspend fun view(
@@ -100,6 +120,12 @@ object NoAnchor : ChainAnchor {
     ) = Unit
 
     override suspend fun confirm(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) = Unit
+
+    override suspend fun withdraw(
         type: AggregateType,
         id: AggregateId,
         head: ChainHead,
