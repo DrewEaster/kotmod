@@ -45,6 +45,9 @@ private val log = LoggerFactory.getLogger(AggregateManager::class.java)
  * A chained manager never runs inside an outer transaction, so the anchor is never called with a transaction open.
  * [verifiedState] reads a chained aggregate's state, verified, for reads that decide something.
  *
+ * Each of the [projections] is called in the write transaction, after the events are appended and before the command
+ * is recorded; if one throws, the command is rolled back and the exception propagates, unretried.
+ *
  * Events appended here are later picked up by [io.kotmod.reaction.EventReactor] and
  * [io.kotmod.contract.PublicEventContract].
  *
@@ -54,6 +57,8 @@ private val log = LoggerFactory.getLogger(AggregateManager::class.java)
  * @param R the aggregate's rejection type.
  * @param initial decides commands for an aggregate that doesn't exist yet.
  * @param kind names the aggregate type and how its commands, events and rejections are serialized.
+ * @param projections write query rows from each accepted command's new events, in the write transaction, in list
+ *   order (see [InlineProjection]); none by default.
  * @param chaining turns on the hash chain; `null` (the default) stores events without links.
  */
 class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent, R : Any>(
@@ -62,6 +67,7 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
     private val backend: DomainPersistenceBackend<E>,
     private val initial: InitialState<S, C, E, R>,
     private val maxConflictRetries: Int = 5,
+    private val projections: List<InlineProjection<E>> = emptyList(),
     private val chaining: Chaining<S, E>? = null,
 ) {
     private val aggregateType: AggregateType get() = kind.type
@@ -171,15 +177,16 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
                             backend.saveMeta(aggregateType, id, expectedVersion = undecided.meta?.version, eventCount = outcome.events.size)
                         repository.save(id, outcome.state)
                         if (outcome.events.isNotEmpty()) {
-                            backend.appendEvents(
+                            val pending =
                                 wrapPending(
                                     id = id,
                                     causationId = commandId,
                                     correlationId = correlationId,
                                     events = outcome.events,
                                     firstSequence = lastSequence - outcome.events.size + 1,
-                                ),
-                            )
+                                )
+                            backend.appendEvents(pending)
+                            project(id, pending)
                         }
                         backend.recordCommandHandled(aggregateType, id, commandId)
                     }
@@ -312,7 +319,21 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
             throw StateDoesNotRoundTripException(aggregateType, id)
         }
         backend.appendEvents(write.events)
+        project(id, write.events)
         backend.recordCommandHandled(aggregateType, id, commandId)
+    }
+
+    /** Calls the projections, in list order, with the events just appended; runs inside the write transaction. */
+    private fun project(
+        id: AggregateId,
+        events: List<PendingEvent<E>>,
+    ) {
+        try {
+            for (projection in projections) projection.project(id, events)
+        } catch (e: DddException) {
+            // Not this handle's own write conflict (a projection may run a nested handle): never retried.
+            throw DecisionFailed(e)
+        }
     }
 
     /** Confirms a head after its write committed. A failure leaves it pending; the next verified read confirms it. */
