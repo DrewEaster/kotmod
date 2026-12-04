@@ -71,12 +71,19 @@ class ChainVerifierTest {
         }
     }
 
-    /** A valid chain of [events], numbered from 1. */
-    private fun chain(vararg events: CounterEvent): List<StoredChainEvent> =
+    /**
+     * A valid chain of [events], numbered from 1. Event n carries the state hash `stateAfter(states[n - 1])`, or
+     * `stateAfter(n)` when [states] is not given.
+     */
+    private fun chain(
+        vararg events: CounterEvent,
+        states: List<Long>? = null,
+    ): List<StoredChainEvent> =
         relink(
             events.mapIndexed { i, e ->
                 val sequence = i + 1L
-                StoredChainEvent(sequence, EventId("e-$sequence"), CommandId("c-$sequence"), null, serialization.serialize(e), 1_000_000L * sequence, null, stateAfter(sequence))
+                val state = stateAfter(states?.get(i) ?: sequence)
+                StoredChainEvent(sequence, EventId("e-$sequence"), CommandId("c-$sequence"), null, serialization.serialize(e), 1_000_000L * sequence, null, state)
             },
         )
 
@@ -188,7 +195,7 @@ class ChainVerifierTest {
     @Test
     fun `a chain rewritten consistently is caught only by the anchor`() =
         runTest {
-            val original = chain(Sealed(1), Sealed(2), Ticked(3))
+            val original = chain(Sealed(1), Sealed(2), Ticked(3), states = listOf(1, 2, 2))
             val rewritten = original.toMutableList()
             rewritten[1] = rewritten[1].copy(serialized = SerializedEvent("Sealed", 1, "200"))
             val forged = relink(rewritten)
@@ -312,7 +319,7 @@ class ChainVerifierTest {
     @Test
     fun `a pending proposal matching the database is confirmed`() =
         runTest {
-            val events = chain(Sealed(1), Ticked(2), Sealed(3), Ticked(4))
+            val events = chain(Sealed(1), Ticked(2), Sealed(3), Ticked(4), states = listOf(1, 2, 3, 3))
             val anchor = FakeAnchor()
             anchor.propose(type, id, head(events[0]))
             anchor.propose(type, id, head(events[2]))
@@ -327,7 +334,7 @@ class ChainVerifierTest {
     @Test
     fun `unanchored events after the confirmed head need no anchor`() =
         runTest {
-            val events = chain(Ticked(1), Sealed(2), Ticked(3), Ticked(4))
+            val events = chain(Ticked(1), Sealed(2), Ticked(3), Ticked(4), states = listOf(1, 2, 2, 2))
             val anchor = FakeAnchor()
             anchor.setConfirmed(type, id, head(events[1]))
 
@@ -335,17 +342,70 @@ class ChainVerifierTest {
 
             assertEquals(Verified(head(events[3])), verified)
             assertEquals(listOf("view"), anchor.calls.map { it.name })
-            assertEquals(2, serialization.deserialized, "only the events after the confirmed head are read")
+            assertEquals(3, serialization.deserialized, "only the events back to the last anchored one are read")
         }
 
     @Test
-    fun `a chain with no anchored events needs no anchor`() =
+    fun `a chain with events but no anchored event is an unanchored state change`() =
         runTest {
-            val events = chain(Ticked(1), Ticked(2))
+            val events = chain(Ticked(1), Ticked(2), states = listOf(1, 1))
             val anchor = FakeAnchor()
 
-            assertEquals(Verified(head(events[1])), verifier(anchor).verify(id, db(events)))
-            assertEquals(listOf("view"), anchor.calls.map { it.name })
+            assertEquals(TamperReason.UNANCHORED_STATE_CHANGE, tamperReason { verifier(anchor).verify(id, db(events)) })
+            assertEquals(listOf("view"), anchor.calls.map { it.name }, "a local failure is reported at once, never re-read")
+        }
+
+    @Test
+    fun `tail state edited with its links recomputed is an unanchored state change`() =
+        runTest {
+            val events = chain(Sealed(1), Ticked(2), Ticked(3), states = listOf(1, 1, 1))
+            val anchor = FakeAnchor()
+            anchor.setConfirmed(type, id, head(events[0]))
+            verifier(anchor).verify(id, db(events))
+            val forged = relink(events.map { if (it.sequence > 1) it.copy(stateHash = stateAfter(9)) else it })
+
+            assertEquals(TamperReason.UNANCHORED_STATE_CHANGE, tamperReason { verifier(anchor).verify(id, db(forged)) })
+        }
+
+    @Test
+    fun `a fabricated unanchored event with a new state is an unanchored state change`() =
+        runTest {
+            val events = chain(Sealed(1))
+            val anchor = FakeAnchor()
+            anchor.setConfirmed(type, id, head(events[0]))
+            val forged = relink(events + chain(Sealed(1), Ticked(2), states = listOf(1, 9))[1])
+
+            assertEquals(TamperReason.UNANCHORED_STATE_CHANGE, tamperReason { verifier(anchor).verify(id, db(forged)) })
+        }
+
+    @Test
+    fun `an anchored event retyped to an unanchored one is caught`() =
+        runTest {
+            val events = chain(Sealed(1), Sealed(2))
+            val anchor = FakeAnchor()
+            anchor.setConfirmed(type, id, head(events[0]))
+            val forged = relink(events.map { if (it.sequence == 2L) it.copy(serialized = serialization.serialize(Ticked(2))) else it })
+
+            assertEquals(TamperReason.UNANCHORED_STATE_CHANGE, tamperReason { verifier(anchor).verify(id, db(forged)) })
+        }
+
+    @Test
+    fun `a command's unanchored events after its anchored one share its state`() =
+        runTest {
+            val events = chain(Ticked(1), Sealed(2), Ticked(3), states = listOf(2, 2, 2))
+            val anchor = FakeAnchor()
+            anchor.propose(type, id, head(events[1]))
+
+            assertEquals(Verified(head(events[2])), verifier(anchor).verify(id, db(events)))
+            assertEquals(head(events[1]), anchor.confirmed(type, id))
+        }
+
+    @Test
+    fun `without an anchor unanchored state changes are not checked`() =
+        runTest {
+            val events = chain(Ticked(1), Ticked(2))
+
+            assertEquals(Verified(head(events[1])), verifier(NoAnchor).verify(id, db(events)))
         }
 
     @Test

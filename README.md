@@ -770,14 +770,20 @@ fun chainedOrders(
         Chaining(
             stateSerializer = Order.serializer(),
             anchor = StoreAnchor(store),
-            anchors = { it is OrderShipped || it is OrderCancelled },
         ),
 )
 ```
 
 With no `anchor`, the default `NoAnchor` is used and only the first kind of damage is caught. `anchors` chooses
-which events are worth anchoring (default: all of them); an event that isn't anchored is still in the chain, and
-the next anchored event commits to it.
+which events are anchored (default: all of them). An event that isn't anchored is still in the chain, and the
+next anchored event commits to it, but with an anchor every change of state must reach the anchor: an accepted
+command whose new state differs from the current one (creating the aggregate included) must raise at least one
+anchored event, or it fails with `IllegalStateException` before anything is proposed or written. Each load checks
+the same thing from the stored side: every event after the last anchored one carries that event's state
+fingerprint, and an aggregate with events has an anchored one (`TamperReason.UNANCHORED_STATE_CHANGE`). Without
+that, someone with database access could edit the state and relink the unanchored events after the last anchored
+one. So leave an event out of `anchors` only when it belongs to a command that also raises an anchored event, or
+to a command that leaves the state as it was.
 
 Use `verifiedState` when you read in order to decide something. It returns `null` for an aggregate that doesn't
 exist, and throws `IllegalStateException` on a manager without chaining and inside an outer transaction. Handle
@@ -865,6 +871,8 @@ An implementation has to follow these rules:
 
 - Every accepted command must raise at least one event; a chained command that raises none fails with
   `IllegalStateException`, because there would be no link to carry the new state.
+- With an anchor, every command that changes the state must raise at least one event that `anchors` accepts
+  (`IllegalStateException` otherwise).
 - State must round-trip exactly: what the repository reads back after a save has to serialize to the same JSON as
   what was saved. If not, the write rolls back with `StateDoesNotRoundTripException` (never retried).
 - A chained command can't run inside an outer transaction (`jdbc.transaction { … }`): the anchor can't be

@@ -112,6 +112,12 @@ enum class TamperReason {
     ANCHORED_EVENT_NOT_PROPOSED,
 
     /**
+     * With an anchor, an event after the last anchored event carries a different state hash from it, or there are
+     * events and none of them is anchored: the state changed with nothing proposed to the anchor.
+     */
+    UNANCHORED_STATE_CHANGE,
+
+    /**
      * The command history disagrees with the chain: a command recorded as accepted has no event in the chain, or
      * a command with events in the chain is not recorded.
      */

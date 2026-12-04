@@ -236,7 +236,6 @@ fun chainedOrders(
         Chaining(
             stateSerializer = Order.serializer(),
             anchor = StoreAnchor(store),
-            anchors = { it is OrderShipped || it is OrderCancelled },
         ),
 )
 

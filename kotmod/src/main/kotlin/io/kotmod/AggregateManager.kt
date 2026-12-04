@@ -5,6 +5,7 @@ import io.kotmod.chain.ChainLinks
 import io.kotmod.chain.ChainVerifier
 import io.kotmod.chain.Chaining
 import io.kotmod.chain.Link
+import io.kotmod.chain.NoAnchor
 import io.kotmod.chain.Verified
 import io.kotmod.chain.epochMicros
 import io.kotmod.jdbc.KotmodTransaction
@@ -39,7 +40,10 @@ private val log = LoggerFactory.getLogger(AggregateManager::class.java)
  *   the command id's record are read as one snapshot: if the version moves while they're read, they're read again.
  *   A command recorded as accepted must have raised an event in the chain, and one with events in the chain must be
  *   recorded ([io.kotmod.chain.TamperReason.COMMAND_HISTORY_MISMATCH]).
- * - **Decide** must raise at least one event for every accepted command.
+ * - **Decide** must raise at least one event for every accepted command. With an anchor other than
+ *   [io.kotmod.chain.NoAnchor], an accepted command whose new state's fingerprint differs from the current one (or
+ *   that creates the aggregate) must raise at least one event that [Chaining.anchors] ([IllegalStateException]
+ *   otherwise, before anything is proposed or written).
  * - **Write** links each new event to the one before and to the new state's fingerprint. Before the transaction, the
  *   head of the last new event that [Chaining.anchors] is proposed to the anchor; inside it, the saved state must
  *   read back with the same fingerprint ([StateDoesNotRoundTripException]); after it, the head is confirmed.
@@ -96,8 +100,9 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
      * @throws RejectionDeserializationException if the recorded rejection can't be read back.
      * @throws ChainTamperedException on a chained manager, if the aggregate's chain fails verification.
      * @throws StateDoesNotRoundTripException on a chained manager, if the saved state reads back differently.
-     * @throws IllegalStateException on a chained manager, inside an outer transaction or when an accepted command
-     *   raises no events.
+     * @throws IllegalStateException on a chained manager, inside an outer transaction, when an accepted command
+     *   raises no events, or, with an anchor, when an accepted command changes the state and raises no anchored
+     *   event.
      */
     suspend fun handle(
         id: AggregateId,
@@ -255,6 +260,11 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
             is Outcome.Accept -> {
                 check(outcome.events.isNotEmpty()) { "a chained aggregate must raise an event for every accepted command" }
                 val write = chainWrite(chaining, id, commandId, correlationId, verified.last, outcome)
+                if (chaining.anchor !== NoAnchor && write.anchoredHead == null) {
+                    // Every state change must reach the anchor; the verifier refuses a chain where one doesn't.
+                    val current = snapshot.state?.let { ChainLinks.stateHash(chaining.stateSerializer, it) }
+                    check(write.stateHash == current) { "a chained command that changes state must raise an anchored event" }
+                }
 
                 // Propose before the write, with no transaction open; a failure propagates and nothing is written.
                 write.anchoredHead?.let { chaining.anchor.propose(aggregateType, id, it) }

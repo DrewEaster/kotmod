@@ -17,6 +17,7 @@ import io.kotmod.support.OrderCommand
 import io.kotmod.support.OrderEvent
 import io.kotmod.support.OrderPlaced
 import io.kotmod.support.OrderRejection
+import io.kotmod.support.OrderShipped
 import io.kotmod.support.PendingOrder
 import io.kotmod.support.PlaceOrder
 import io.kotmod.support.ShipOrder
@@ -152,16 +153,60 @@ class AggregateManagerChainTest {
         }
 
     @Test
-    fun `an unanchored event is not proposed`() =
+    fun `a command that does not change state, with only unanchored events, is accepted with no propose`() =
         runTest {
             orders = chained(anchors = { it is OrderPlaced })
 
             orders.handle(id, PlaceOrder("book"))
-            orders.handle(id, ShipOrder)
+            val result = orders.handle(id, DecideWith { state -> accept(state!!, OrderShipped("noted")) })
 
+            assertEquals(CommandResult.Accepted(PendingOrder("book")), result)
             assertEquals(listOf(head(1)), proposals())
             assertEquals(head(1), anchor.confirmed(type, id))
             assertEquals(2, backend.events.size)
+            assertEquals(PendingOrder("book"), orders.verifiedState(id))
+        }
+
+    @Test
+    fun `a command that changes state with only unanchored events is refused`() =
+        runTest {
+            orders = chained(anchors = { it is OrderPlaced })
+            orders.handle(id, PlaceOrder("book"))
+
+            val failure = assertFailsWith<IllegalStateException> { orders.handle(id, ShipOrder) }
+
+            assertEquals("a chained command that changes state must raise an anchored event", failure.message)
+            assertEquals(listOf(head(1)), proposals())
+            assertEquals(1L, version())
+            assertEquals(1, backend.events.size)
+            assertEquals(1, backend.commands.size)
+            assertEquals(PendingOrder("book"), repo.store[id])
+        }
+
+    @Test
+    fun `creating an aggregate with only unanchored events is refused`() =
+        runTest {
+            orders = chained(anchors = { it is OrderShipped })
+
+            val failure = assertFailsWith<IllegalStateException> { orders.handle(id, PlaceOrder("book")) }
+
+            assertEquals("a chained command that changes state must raise an anchored event", failure.message)
+            assertEquals(emptyList(), proposals())
+            assertNull(version())
+            assertEquals(0, backend.events.size)
+            assertEquals(0, backend.commands.size)
+            assertEquals(0, backend.transactionsCommitted)
+        }
+
+    @Test
+    fun `without an anchor a state change needs no anchored event`() =
+        runTest {
+            orders = chained(anchor = NoAnchor, anchors = { it is OrderPlaced })
+
+            orders.handle(id, PlaceOrder("book"))
+            orders.handle(id, ShipOrder)
+
+            assertEquals(ShippedOrder("book"), orders.verifiedState(id))
         }
 
     @Test

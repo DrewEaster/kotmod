@@ -26,7 +26,8 @@ internal data class Verified(
  * Checks an aggregate's stored chain against itself and against [anchor].
  *
  * Each attempt reads the anchor first and the database second, so a head the anchor confirmed is always in the
- * database read after it. Local failures are reported at once. Only an anchoring event past the confirmed head with
+ * database read after it. Local failures are reported at once. With an anchor, the local checks include that every
+ * state change is held by an anchored event ([TamperReason.UNANCHORED_STATE_CHANGE]). Only an anchoring event past the confirmed head with
  * no matching proposal is read again, since its proposal may have been made after the anchor was read. It is
  * reported only when [maxAnchorRereads] attempts in a row find the same unmatched head (sequence and link): while
  * that head changes from one attempt to the next, other writers are making progress, so the count starts again.
@@ -69,6 +70,8 @@ internal class ChainVerifier<E : DomainEvent>(
             val (events, stateHash) = loadDb()
             val last = checkLocally(id, events, stateHash)
             if (anchor === NoAnchor) return Verified(last)
+            val lastAnchored = lastAnchored(events)
+            checkAnchoredState(id, events, lastAnchored)
 
             val confirmed = view.confirmed
             if (confirmed != null) {
@@ -80,7 +83,7 @@ internal class ChainVerifier<E : DomainEvent>(
                 }
             }
 
-            val anchored = lastAnchoredAfter(events, confirmed?.sequence ?: 0) ?: return Verified(last)
+            val anchored = lastAnchored?.takeIf { it.sequence > (confirmed?.sequence ?: 0) } ?: return Verified(last)
             val head = ChainHead(anchored.sequence, anchored.link!!)
             if (head in view.pending) {
                 confirmBestEffort(id, head)
@@ -164,11 +167,27 @@ internal class ChainVerifier<E : DomainEvent>(
         return ChainHead(last.sequence, last.link!!)
     }
 
-    /** The last event after [after] whose deserialized form anchors, reading only those events. */
-    private fun lastAnchoredAfter(
+    /** The last event whose deserialized form anchors, reading only the events from the end back to it. */
+    private fun lastAnchored(events: List<StoredChainEvent>): StoredChainEvent? =
+        events.asReversed().firstOrNull { anchors(serialization.deserialize(it.serialized)) }
+
+    /**
+     * With an anchor, every state change is held by an anchored event: each event after [lastAnchored] carries its
+     * state hash (a command's events share the command's state hash, and a command that changes the state raises an
+     * anchored event), and there is an anchored event as soon as there are events. Otherwise someone could edit the
+     * state and relink the unanchored events after the anchor's reach.
+     */
+    private fun checkAnchoredState(
+        id: AggregateId,
         events: List<StoredChainEvent>,
-        after: Long,
-    ): StoredChainEvent? = events.asReversed().asSequence().takeWhile { it.sequence > after }.firstOrNull { anchors(serialization.deserialize(it.serialized)) }
+        lastAnchored: StoredChainEvent?,
+    ) {
+        if (events.isEmpty()) return
+        if (lastAnchored == null) tampered(id, TamperReason.UNANCHORED_STATE_CHANGE, "there are events but none is anchored")
+        events.firstOrNull { it.sequence > lastAnchored.sequence && it.stateHash != lastAnchored.stateHash }?.let {
+            tampered(id, TamperReason.UNANCHORED_STATE_CHANGE, "event ${it.sequence} changes the state after the last anchored event ${lastAnchored.sequence}")
+        }
+    }
 
     private fun tampered(
         id: AggregateId,
