@@ -173,8 +173,8 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
                         // timestamp truncated to microseconds, so it is stored truncated.
                         val timestamp = metadata.timestamp.toJavaInstant().let { if (chained != null) it.truncatedTo(ChronoUnit.MICROS) else it }
                         ps.setObject(10, OffsetDateTime.ofInstant(timestamp, ZoneOffset.UTC))
-                        ps.setBytes(11, chained?.link?.bytes)
-                        ps.setBytes(12, chained?.stateHash?.bytes)
+                        ps.setBytes(11, chained?.link?.toByteArray())
+                        ps.setBytes(12, chained?.stateHash?.toByteArray())
                         ps.addBatch()
                     }
                     ps.executeBatch()

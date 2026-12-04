@@ -8,27 +8,50 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.HexFormat
 
-/** One 32-byte SHA-256 value in a hash chain: a link, or a state fingerprint. Compares and hashes by content. */
+/**
+ * One 32-byte SHA-256 value in a hash chain: a link, or a state fingerprint. Compares and hashes by content.
+ * Immutable: it keeps its own copy of the bytes it is given and hands out copies.
+ */
 class Link(
-    val bytes: ByteArray,
+    bytes: ByteArray,
 ) {
+    private val content: ByteArray = bytes.copyOf()
+
     init {
-        require(bytes.size == SIZE) { "A Link must be exactly $SIZE bytes, was ${bytes.size}" }
+        require(content.size == SIZE) { "A Link must be exactly $SIZE bytes, was ${content.size}" }
     }
 
-    override fun equals(other: Any?): Boolean = other is Link && bytes.contentEquals(other.bytes)
+    /** A copy of the link's 32 bytes. */
+    fun toByteArray(): ByteArray = content.copyOf()
 
-    override fun hashCode(): Int = bytes.contentHashCode()
+    /** Feeds the link's bytes to [digest] without copying them. */
+    internal fun updateDigest(digest: MessageDigest) = digest.update(content)
+
+    override fun equals(other: Any?): Boolean = other is Link && content.contentEquals(other.content)
+
+    override fun hashCode(): Int = content.contentHashCode()
 
     /** The link as lowercase hex. */
-    override fun toString(): String = bytes.joinToString("") { "%02x".format(it) }
+    override fun toString(): String = HEX.formatHex(content)
 
     companion object {
         private const val SIZE = 32
+        private val HEX = HexFormat.of()
 
         /** The previous link of an aggregate's first event: 32 zero bytes. */
         val ZERO: Link = Link(ByteArray(SIZE))
+
+        /**
+         * Reads a link from [hex], 64 hex digits in lowercase or uppercase.
+         *
+         * @throws IllegalArgumentException if [hex] is not 64 hex digits.
+         */
+        fun fromHex(hex: String): Link {
+            require(hex.length == SIZE * 2) { "A Link must be ${SIZE * 2} hex digits, was ${hex.length} characters" }
+            return Link(HEX.parseHex(hex))
+        }
     }
 }
 
@@ -57,7 +80,7 @@ object ChainLinks {
     ): Link {
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update(DOMAIN.toByteArray(Charsets.UTF_8))
-        digest.update(previous.bytes)
+        previous.updateDigest(digest)
         digest.lengthPrefixed(type.value)
         digest.lengthPrefixed(id.value)
         digest.update(ByteBuffer.allocate(8).putLong(sequence).array())
@@ -66,7 +89,7 @@ object ChainLinks {
         digest.update(ByteBuffer.allocate(4).putInt(serialized.version).array())
         digest.lengthPrefixed(serialized.payload)
         digest.update(ByteBuffer.allocate(8).putLong(timestampMicros).array())
-        digest.update(stateHash.bytes)
+        stateHash.updateDigest(digest)
         return Link(digest.digest())
     }
 

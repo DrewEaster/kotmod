@@ -114,4 +114,36 @@ class ChainLinksTest {
         assertEquals("0a".repeat(32), Link(ByteArray(32) { 10 }).toString())
         assertEquals("ff".repeat(32), Link(ByteArray(32) { -1 }).toString())
     }
+
+    @Test
+    fun `a link keeps its own copy of the bytes`() {
+        val given = ByteArray(32) { 1 }
+        val link = Link(given)
+        given[0] = 99
+        assertEquals(Link(ByteArray(32) { 1 }), link)
+
+        link.toByteArray()[0] = 99
+        assertEquals(Link(ByteArray(32) { 1 }), link)
+
+        Link.ZERO.toByteArray()[0] = 99
+        assertEquals("00".repeat(32), Link.ZERO.toString())
+    }
+
+    @Test
+    fun `a link round-trips through hex`() {
+        val link = Link(ByteArray(32) { (it * 7).toByte() })
+
+        assertEquals(link, Link.fromHex(link.toString()))
+        assertEquals(link, Link.fromHex(link.toString().uppercase()))
+        assertEquals(Link.ZERO, Link.fromHex("00".repeat(32)))
+    }
+
+    @Test
+    fun `bad hex is refused`() {
+        assertFailsWith<IllegalArgumentException> { Link.fromHex("00".repeat(31)) }
+        assertFailsWith<IllegalArgumentException> { Link.fromHex("00".repeat(33)) }
+        assertFailsWith<IllegalArgumentException> { Link.fromHex("0g" + "00".repeat(31)) }
+        assertFailsWith<IllegalArgumentException> { Link.fromHex(" 0" + "00".repeat(31)) }
+        assertFailsWith<IllegalArgumentException> { Link.fromHex("") }
+    }
 }
