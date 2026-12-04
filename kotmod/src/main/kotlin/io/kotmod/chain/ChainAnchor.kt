@@ -28,6 +28,25 @@ data class AnchorView(
  *
  * kotmod calls these functions outside any database transaction. An implementation that blocks moves its own
  * work off the caller's thread (for example with `withContext(Dispatchers.IO)`).
+ *
+ * An implementation must meet these requirements; the chain's guarantees rest on them:
+ * 1. A [view] that starts after a [propose] has returned includes that proposal, or a confirmed head at or past
+ *    it. It reads from a source that isn't behind (not, for example, a lagging replica).
+ * 2. [propose] returns only once the proposal is durably stored. It throws [io.kotmod.ChainHeadMovedException]
+ *    only when the confirmed head is at or past the proposal's sequence; any other failure is another exception
+ *    (the command fails and nothing is written).
+ * 3. Pending proposals are never evicted or replaced, except by a [confirm] at or past their sequence. If the
+ *    implementation bounds them and the bound is reached, it refuses the new proposal with an exception.
+ * 4. [confirm] is monotonic and idempotent, and only makes a proposed (pending) head the confirmed one. At or before
+ *    the confirmed head it is a no-op, apart from dropping the pending proposals at or before it.
+ * 5. [view] runs on every chained load and [confirm] may run on a load (to heal a lost confirm), so both are
+ *    bounded in time.
+ *
+ * Migration hazards: plugging an anchor into aggregates that already have anchored events, or widening
+ * [Chaining.anchors], makes those aggregates fail with [TamperReason.ANCHORED_EVENT_NOT_PROPOSED] unless the anchor
+ * is seeded with their heads first; an aggregate whose stored history changed state with no anchored event after
+ * it fails with [TamperReason.UNANCHORED_STATE_CHANGE] whatever the anchor holds. And an instance that can't
+ * deserialize a newer event type can't verify an aggregate that holds one (a rolling deploy that adds an event type).
  */
 interface ChainAnchor {
     /** Returns the confirmed head and the pending proposals for [type]/[id]. */
@@ -37,10 +56,11 @@ interface ChainAnchor {
     ): AnchorView
 
     /**
-     * Records [head] as pending for [type]/[id]; it never replaces another pending proposal.
+     * Records [head] as pending for [type]/[id], durably, before it returns; it never replaces another pending
+     * proposal.
      *
-     * Implementations throw [io.kotmod.ChainHeadMovedException] when the anchor already holds a confirmed head at
-     * or past `head.sequence`.
+     * Implementations throw [io.kotmod.ChainHeadMovedException] when, and only when, the anchor already holds a
+     * confirmed head at or past `head.sequence`.
      */
     suspend fun propose(
         type: AggregateType,
@@ -51,9 +71,10 @@ interface ChainAnchor {
     /**
      * Makes [head] the confirmed head of [type]/[id] and drops every pending proposal at or before its sequence.
      *
-     * Confirming is monotonic: confirming at or before the current confirmed sequence leaves the confirmed head
-     * unchanged (implementations must never move it backwards), but still drops the pending proposals at or before
-     * `head.sequence`. A late confirm, from a writer or a reader that lost a race, is therefore harmless.
+     * Confirming is monotonic and idempotent: confirming at or before the current confirmed sequence leaves the
+     * confirmed head unchanged (implementations must never move it backwards), but still drops the pending
+     * proposals at or before `head.sequence`. A late confirm, from a writer or a reader that lost a race, is
+     * therefore harmless. Only a proposed (pending) head is ever made the confirmed one.
      */
     suspend fun confirm(
         type: AggregateType,

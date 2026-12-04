@@ -26,9 +26,9 @@ internal data class Verified(
  * Checks an aggregate's stored chain against itself and against [anchor].
  *
  * Each attempt reads the anchor first and the database second, so a head the anchor confirmed is always in the
- * database read after it. Local failures are reported at once. With an anchor, the local checks include that every
- * state change is held by an anchored event ([TamperReason.UNANCHORED_STATE_CHANGE]). Only an anchoring event past the confirmed head with
- * no matching proposal is read again, since its proposal may have been made after the anchor was read. It is
+ * database read after it. Local failures are reported at once; with an anchor, they include a state change that no
+ * anchored event holds ([TamperReason.UNANCHORED_STATE_CHANGE]). Only an anchoring event past the confirmed head
+ * with no matching proposal is read again, since its proposal may have been made after the anchor was read. It is
  * reported only when [maxAnchorRereads] attempts in a row find the same unmatched head (sequence and link): while
  * that head changes from one attempt to the next, other writers are making progress, so the count starts again.
  * If the head is still moving after [maxReads] attempts in all, the reader gives up with [ChainHeadMovedException],

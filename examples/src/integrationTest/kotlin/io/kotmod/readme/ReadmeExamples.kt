@@ -186,13 +186,13 @@ fun ordersWithStatusRows(jdbc: JdbcContext) =
 interface HeadStore {
     suspend fun load(key: String): AnchorView
 
-    /** Adds a pending head; refuses when the confirmed head is already at or past it. */
+    /** Durably adds a pending head; refuses when the confirmed head is already at or past it. */
     suspend fun addPending(
         key: String,
         head: ChainHead,
     ): Boolean
 
-    /** Moves the confirmed head forward (never back) and drops pending heads at or before it. */
+    /** Makes a pending head past the confirmed one confirmed (never back), and drops pending heads at or before it. */
     suspend fun confirmForward(
         key: String,
         head: ChainHead,

@@ -445,13 +445,33 @@ class ChainVerifierTest {
     fun `the fake anchor refuses a proposal at or before its confirmed head`() =
         runTest {
             val anchor = FakeAnchor()
-            anchor.confirm(type, id, ChainHead(3, Link(ByteArray(32) { 3 })))
+            anchor.setConfirmed(type, id, ChainHead(3, Link(ByteArray(32) { 3 })))
 
             val e = assertFailsWith<ChainHeadMovedException> { anchor.propose(type, id, ChainHead(3, Link(ByteArray(32) { 4 }))) }
 
             assertEquals(3, e.sequence)
             anchor.propose(type, id, ChainHead(4, Link(ByteArray(32) { 4 })))
             assertEquals(listOf(ChainHead(4, Link(ByteArray(32) { 4 }))), anchor.pending(type, id))
+        }
+
+    @Test
+    fun `the fake anchor confirms only a proposed head`() =
+        runTest {
+            val anchor = FakeAnchor()
+            val proposed = ChainHead(2, Link(ByteArray(32) { 2 }))
+            anchor.propose(type, id, proposed)
+
+            anchor.confirm(type, id, ChainHead(3, Link(ByteArray(32) { 3 })))
+            anchor.confirm(type, id, ChainHead(2, Link(ByteArray(32) { 9 })))
+
+            assertNull(anchor.confirmed(type, id))
+            assertEquals(listOf(proposed), anchor.pending(type, id))
+
+            anchor.confirm(type, id, proposed)
+            anchor.confirm(type, id, proposed)
+
+            assertEquals(proposed, anchor.confirmed(type, id))
+            assertEquals(emptyList(), anchor.pending(type, id))
         }
 
     @Test

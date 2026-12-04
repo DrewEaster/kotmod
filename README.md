@@ -774,7 +774,10 @@ fun chainedOrders(
 )
 ```
 
-With no `anchor`, the default `NoAnchor` is used and only the first kind of damage is caught. `anchors` chooses
+With no `anchor`, the default `NoAnchor` is used. It still catches an edited or deleted event row, an event or
+state that doesn't match the chain, events without links, and a command history that disagrees with the chain; it
+doesn't catch a chain rewritten consistently (events edited, added or removed with every later link and state
+fingerprint recomputed) or wound back along with its state and version. `anchors` chooses
 which events are anchored (default: all of them). An event that isn't anchored is still in the chain, and the
 next anchored event commits to it, but with an anchor every change of state must reach the anchor: an accepted
 command whose new state differs from the current one (creating the aggregate included) must raise at least one
@@ -817,13 +820,13 @@ or a separate database:
 interface HeadStore {
     suspend fun load(key: String): AnchorView
 
-    /** Adds a pending head; refuses when the confirmed head is already at or past it. */
+    /** Durably adds a pending head; refuses when the confirmed head is already at or past it. */
     suspend fun addPending(
         key: String,
         head: ChainHead,
     ): Boolean
 
-    /** Moves the confirmed head forward (never back) and drops pending heads at or before it. */
+    /** Makes a pending head past the confirmed one confirmed (never back), and drops pending heads at or before it. */
     suspend fun confirmForward(
         key: String,
         head: ChainHead,
@@ -856,16 +859,36 @@ class StoreAnchor(
 }
 ```
 
-An implementation has to follow these rules:
+An implementation has to meet these requirements; kotmod's guarantees rest on them:
 
-- **`confirm` is monotonic.** Confirming at or before the confirmed head leaves the head alone (it still drops
-  the pending proposals at or before it). Never move the confirmed head backwards.
-- **`propose` never replaces another proposal.** Several can be pending for one sequence, because a writer that
-  lost a race leaves its proposal behind.
-- **`propose` refuses a sequence at or before the confirmed head** by throwing `ChainHeadMovedException`. The
-  manager treats it as a conflict and retries the command.
-- Reads help too: a reader that finds the database's last anchored event among the anchor's pending proposals
-  confirms it, so a lost confirm heals itself. This is best-effort, and a failure doesn't fail the read.
+1. **A `view` sees every finished `propose`.** A `view` that starts after a `propose` has returned includes that
+   proposal, or a confirmed head at or past it. Read from a source that isn't behind: not, for example, a lagging
+   replica.
+2. **`propose` returns only once the proposal is durably stored.** It throws `ChainHeadMovedException` only when
+   the confirmed head is already at or past the proposal's sequence (the manager treats that as a conflict and
+   retries the command). Any other failure is any other exception: the command fails and nothing is written.
+3. **Pending proposals are kept.** A proposal is never evicted or replaced, except by a confirm at or past its
+   sequence. Several can be pending for one sequence, because a writer that lost a race leaves its proposal
+   behind. If you bound how many you keep and reach the bound, refuse the new proposal with an exception.
+4. **`confirm` is monotonic and idempotent**, and only makes a proposed (pending) head the confirmed one. At or
+   before the confirmed head it is a no-op, apart from dropping the pending proposals at or before it. Never move
+   the confirmed head backwards.
+5. **`view` and `confirm` are quick.** `view` runs on every chained load and `confirm` may run on a load, so keep
+   both bounded in time (a timeout of your own, for example).
+
+Reads help too: a reader that finds the database's last anchored event among the anchor's pending proposals
+confirms it, so a lost confirm heals itself. This is best-effort, and a failure doesn't fail the read.
+
+**Migration hazards.**
+
+- Plugging an anchor into aggregates that already have anchored events, or widening `anchors`, makes those
+  aggregates fail verification with `ANCHORED_EVENT_NOT_PROPOSED` unless you seed the anchor with their current
+  heads first. Seeding doesn't help with `UNANCHORED_STATE_CHANGE`, which needs only the stored events: an
+  aggregate whose stored history changed state with no anchored event after it (an aggregate written without an
+  anchor, or before `anchors` was narrowed) fails it whatever the anchor holds.
+- An instance that can't deserialize a newer event type can't verify an aggregate that holds one, because
+  verifying reads events to decide which are anchored. During a rolling deploy that adds an event type, old
+  instances fail on aggregates the new ones have written to.
 
 **Rules for the aggregate.**
 
@@ -896,8 +919,9 @@ Migrating a chained aggregate's state to a new shape is not supported in 0.5.0.
 
 **Cost and races.** A chained load reads the aggregate's events as well as its state and rehashes them, so it costs
 an extra query and a rehash that grows with the aggregate's history. A chained read takes a consistent snapshot
-(the aggregate's version is read before and after its events and state). An anchored command makes two anchor
-calls, a propose and a confirm, on top of its database work. Writers racing on one aggregate never raise a
+(the aggregate's version is read before and after its events and state). Every chained load calls the anchor's
+`view` (and may call `confirm`, to heal a lost one); an anchored command calls `view`, `propose` and `confirm`, on
+top of its database work. Writers racing on one aggregate never raise a
 false tamper alarm; they retry like any other conflict, and `maxConflictRetries` (default 5) is the budget. With
 many writers on one aggregate at once, raise it. That applies to unchained managers too.
 
