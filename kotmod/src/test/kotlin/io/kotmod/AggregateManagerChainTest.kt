@@ -383,6 +383,17 @@ class AggregateManagerChainTest {
         }
 
     @Test
+    fun `an anchor's own cancellation during withdraw never stops a conflict being retried`() =
+        runTest {
+            // What an anchor that bounds withdraw with withTimeout throws when it times out.
+            anchor.failWithdraw = CancellationException("the anchor's withdraw timed out")
+            backend.conflictsToInject = 1
+
+            assertEquals(CommandResult.Accepted(PendingOrder("book")), orders.handle(id, PlaceOrder("book")))
+            assertEquals(head(1), anchor.confirmed(type, id))
+        }
+
+    @Test
     fun `a state that does not round-trip fails the write and stores nothing`() =
         runTest {
             val dropsReason =

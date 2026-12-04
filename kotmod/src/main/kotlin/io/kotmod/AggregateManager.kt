@@ -416,9 +416,9 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
         try {
             // Runs even when the caller was cancelled (a timeout during propose, say); the anchor bounds it in time.
             withContext(NonCancellable) { chaining.anchor.withdraw(aggregateType, id, head) }
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            // Under NonCancellable a CancellationException is the anchor's own (its timeout, say), not the caller's:
+            // logged like any failure, so it never replaces the caller's exception.
             log.warn("Withdrawing the chain head {} of {}/{} failed; it stays pending", head.sequence, aggregateType.value, id.value, e)
         }
     }
