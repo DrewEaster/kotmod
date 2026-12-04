@@ -9,6 +9,14 @@ import io.kotmod.AggregateId
 import io.kotmod.AggregateKind
 import io.kotmod.AggregateManager
 import io.kotmod.AggregateType
+import io.kotmod.ChainHeadMovedException
+import io.kotmod.ChainTamperedException
+import io.kotmod.InlineProjection
+import io.kotmod.PendingEvent
+import io.kotmod.chain.AnchorView
+import io.kotmod.chain.ChainAnchor
+import io.kotmod.chain.ChainHead
+import io.kotmod.chain.Chaining
 import io.kotmod.CommandAlreadyRecordedException
 import io.kotmod.CommandId
 import io.kotmod.CommandResult
@@ -131,6 +139,117 @@ suspend fun recordView(
 ) {
     auditLog.emit(orderId, listOf(OrderViewed(viewer)), commandId = CommandId(requestId))
 }
+
+// Guide: Inline projections
+
+class OrderStatusRows(
+    private val jdbc: JdbcContext,
+) : InlineProjection<OrderEvent> {
+    override fun project(
+        id: AggregateId,
+        events: List<PendingEvent<OrderEvent>>,
+    ) {
+        val last = events.last()
+        val status =
+            when (last.event) {
+                is OrderPlaced -> "placed"
+                is OrderShipped -> "shipped"
+                is OrderCancelled -> "cancelled"
+            }
+        jdbc.withConnection { conn ->
+            conn
+                .prepareStatement(
+                    "INSERT INTO order_status (id, status, sequence) VALUES (?, ?, ?) " +
+                        "ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, sequence = EXCLUDED.sequence",
+                ).use { ps ->
+                    ps.setString(1, id.value)
+                    ps.setString(2, status)
+                    ps.setLong(3, last.metadata.sequence)
+                    ps.executeUpdate()
+                }
+        }
+    }
+}
+
+fun ordersWithStatusRows(jdbc: JdbcContext) =
+    AggregateManager(
+        kind = Orders,
+        repository = OrderRepository(jdbc),
+        backend = PostgresDomainPersistenceBackend(jdbc, Orders.eventSerialization),
+        initial = NoOrder,
+        projections = listOf(OrderStatusRows(jdbc)),
+    )
+
+// Guide: Tamper-evident aggregates
+
+/** The anchor's own store: another service or a separate database. */
+interface HeadStore {
+    suspend fun load(key: String): AnchorView
+
+    /** Adds a pending head; refuses when the confirmed head is already at or past it. */
+    suspend fun addPending(
+        key: String,
+        head: ChainHead,
+    ): Boolean
+
+    /** Moves the confirmed head forward (never back) and drops pending heads at or before it. */
+    suspend fun confirmForward(
+        key: String,
+        head: ChainHead,
+    )
+}
+
+class StoreAnchor(
+    private val store: HeadStore,
+) : ChainAnchor {
+    override suspend fun view(
+        type: AggregateType,
+        id: AggregateId,
+    ): AnchorView = store.load("${type.value}/${id.value}")
+
+    override suspend fun propose(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) {
+        if (!store.addPending("${type.value}/${id.value}", head)) {
+            throw ChainHeadMovedException(type, id, head.sequence)
+        }
+    }
+
+    override suspend fun confirm(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) = store.confirmForward("${type.value}/${id.value}", head)
+}
+
+fun chainedOrders(
+    jdbc: JdbcContext,
+    store: HeadStore,
+) = AggregateManager(
+    kind = Orders,
+    repository = OrderRepository(jdbc),
+    backend = PostgresDomainPersistenceBackend(jdbc, Orders.eventSerialization),
+    initial = NoOrder,
+    chaining =
+        Chaining(
+            stateSerializer = Order.serializer(),
+            anchor = StoreAnchor(store),
+            anchors = { it is OrderShipped || it is OrderCancelled },
+        ),
+)
+
+suspend fun shippedOrderForSure(
+    orders: AggregateManager<Order, OrderCommand, OrderEvent, OrderRejection>,
+    orderId: AggregateId,
+): Order? =
+    try {
+        orders.verifiedState(orderId)
+    } catch (e: ChainTamperedException) {
+        println("Order ${e.aggregateId.value} failed verification: ${e.reason}")
+        throw e
+    }
 
 // Guide: Event serialization and schema migrations
 

@@ -90,6 +90,7 @@ object Orders : AggregateKind<OrderCommand, OrderEvent, OrderRejection>(
 
 typealias OrderOutcome = Outcome<Order, OrderEvent, OrderRejection>
 
+@Serializable
 sealed interface Order : AggregateState<Order, OrderCommand, OrderEvent, OrderRejection>
 
 object NoOrder : InitialState<Order, OrderCommand, OrderEvent, OrderRejection> {
@@ -100,6 +101,7 @@ object NoOrder : InitialState<Order, OrderCommand, OrderEvent, OrderRejection> {
         }
 }
 
+@Serializable
 data class PendingOrder(
     val item: String,
 ) : Order {
@@ -118,6 +120,7 @@ data class PendingOrder(
         }
 }
 
+@Serializable
 data class ShippedOrder(
     val item: String,
 ) : Order {
@@ -128,6 +131,7 @@ data class ShippedOrder(
         }
 }
 
+@Serializable
 data class CancelledOrder(
     val item: String,
     val reason: String,

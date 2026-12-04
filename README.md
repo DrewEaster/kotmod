@@ -14,6 +14,8 @@ in**, so those events reliably drive follow-up work in your own service and in o
 - [Guides](#guides)
   - [Aggregates and commands](#aggregates-and-commands)
   - [Event-only aggregates](#event-only-aggregates)
+  - [Inline projections](#inline-projections)
+  - [Tamper-evident aggregates](#tamper-evident-aggregates)
   - [Event serialization and schema migrations](#event-serialization-and-schema-migrations)
   - [Postgres setup](#postgres-setup)
   - [Event policies](#event-policies)
@@ -25,6 +27,7 @@ in**, so those events reliably drive follow-up work in your own service and in o
   - [Process managers](#process-managers)
 - [Running in production](#running-in-production)
 - [Known limitations](#known-limitations)
+- [Upgrading from 0.4](#upgrading-from-04)
 - [Upgrading from 0.3](#upgrading-from-03)
 - [Upgrading from 0.3.0](#upgrading-from-030)
 - [Upgrading from 0.2.0](#upgrading-from-020)
@@ -193,6 +196,7 @@ you can unit-test without a database.
 ```kotlin
 typealias OrderOutcome = Outcome<Order, OrderEvent, OrderRejection>
 
+@Serializable
 sealed interface Order : AggregateState<Order, OrderCommand, OrderEvent, OrderRejection>
 
 object NoOrder : InitialState<Order, OrderCommand, OrderEvent, OrderRejection> {
@@ -203,6 +207,7 @@ object NoOrder : InitialState<Order, OrderCommand, OrderEvent, OrderRejection> {
         }
 }
 
+@Serializable
 data class PendingOrder(
     val item: String,
 ) : Order {
@@ -221,6 +226,7 @@ data class PendingOrder(
         }
 }
 
+@Serializable
 data class ShippedOrder(
     val item: String,
 ) : Order {
@@ -231,6 +237,7 @@ data class ShippedOrder(
         }
 }
 
+@Serializable
 data class CancelledOrder(
     val item: String,
     val reason: String,
@@ -664,6 +671,205 @@ suspend fun recordView(
 optimistic concurrency work exactly as they do for `AggregateManager`. Its events go into the same event
 log as everything else; an event policy only receives the aggregate types it listens to with `on(...)`, so they
 never reach one that doesn't ask for them.
+
+### Inline projections
+
+An event policy reacts to events after they are committed, so what it writes can lag behind the aggregate. When
+a row has to be exactly in step with the aggregate's state and events (a lookup table you query by something other
+than the id, say), use an `InlineProjection`. The manager calls it inside the command's own transaction, so the
+rows commit or roll back together with the events and the state:
+
+```kotlin
+class OrderStatusRows(
+    private val jdbc: JdbcContext,
+) : InlineProjection<OrderEvent> {
+    override fun project(
+        id: AggregateId,
+        events: List<PendingEvent<OrderEvent>>,
+    ) {
+        val last = events.last()
+        val status =
+            when (last.event) {
+                is OrderPlaced -> "placed"
+                is OrderShipped -> "shipped"
+                is OrderCancelled -> "cancelled"
+            }
+        jdbc.withConnection { conn ->
+            conn
+                .prepareStatement(
+                    "INSERT INTO order_status (id, status, sequence) VALUES (?, ?, ?) " +
+                        "ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, sequence = EXCLUDED.sequence",
+                ).use { ps ->
+                    ps.setString(1, id.value)
+                    ps.setString(2, status)
+                    ps.setLong(3, last.metadata.sequence)
+                    ps.executeUpdate()
+                }
+        }
+    }
+}
+```
+
+Pass it to the manager in `projections`:
+
+```kotlin
+fun ordersWithStatusRows(jdbc: JdbcContext) =
+    AggregateManager(
+        kind = Orders,
+        repository = OrderRepository(jdbc),
+        backend = PostgresDomainPersistenceBackend(jdbc, Orders.eventSerialization),
+        initial = NoOrder,
+        projections = listOf(OrderStatusRows(jdbc)),
+    )
+```
+
+How it behaves:
+
+- It runs once per accepted command that raised events, after the events are appended and before the command is
+  recorded as handled. A rejected command, a duplicate and a command that raises nothing project nothing.
+- `events` are the command's new events, in sequence order, and never empty. Write through the same
+  `JdbcContext` as the backend, so the rows join the transaction.
+- It is blocking and runs on the backend's transaction thread. Keep it short; don't call anything slow or remote.
+- Projections run in list order. An exception from one propagates unchanged and rolls the whole command back,
+  including the other projections' rows. It is not a conflict, so the command isn't retried.
+- When a command conflicts with another writer and is retried, each attempt runs the projection again in a new
+  transaction, so write rows that are safe to repeat (an upsert, as above).
+
+### Tamper-evident aggregates
+
+An `AggregateManager` can chain its aggregates: every event it writes carries a SHA-256 link to the event before
+it and a fingerprint of the aggregate's state after it, and every load checks the chain before it decides. Chaining
+is opt-in and changes nothing for a manager built without it.
+
+**What it catches.** On its own, chaining catches an event row that was edited or deleted, a gap in the
+sequence, state that no longer matches the last event, and plain corruption. A chain is only checked against
+itself, though: someone who can rewrite every later row consistently (or delete the newest events, winding the
+aggregate back) leaves a chain that still verifies. Only an **anchor** catches that. An anchor keeps the
+chain's head outside the database, so a rewritten or wound-back chain no longer matches it.
+
+Turn chaining on with `Chaining`. The state must be serializable, because its fingerprint is taken from its JSON
+(the quickstart's order states carry `@Serializable` for this):
+
+```kotlin
+fun chainedOrders(
+    jdbc: JdbcContext,
+    store: HeadStore,
+) = AggregateManager(
+    kind = Orders,
+    repository = OrderRepository(jdbc),
+    backend = PostgresDomainPersistenceBackend(jdbc, Orders.eventSerialization),
+    initial = NoOrder,
+    chaining =
+        Chaining(
+            stateSerializer = Order.serializer(),
+            anchor = StoreAnchor(store),
+            anchors = { it is OrderShipped || it is OrderCancelled },
+        ),
+)
+```
+
+With no `anchor`, the default `NoAnchor` is used and only the first kind of damage is caught. `anchors` chooses
+which events are worth anchoring (default: all of them); an event that isn't anchored is still in the chain, and
+the next anchored event commits to it.
+
+Use `verifiedState` when you read in order to decide something, and handle `ChainTamperedException`, which
+carries a `reason` (a `TamperReason`) and is never retried:
+
+```kotlin
+suspend fun shippedOrderForSure(
+    orders: AggregateManager<Order, OrderCommand, OrderEvent, OrderRejection>,
+    orderId: AggregateId,
+): Order? =
+    try {
+        orders.verifiedState(orderId)
+    } catch (e: ChainTamperedException) {
+        println("Order ${e.aggregateId.value} failed verification: ${e.reason}")
+        throw e
+    }
+```
+
+`handle` verifies the chain too, before it decides. Reading the aggregate through the repository directly skips
+the check.
+
+**Writing an anchor.** `ChainAnchor` has three `suspend` functions. kotmod never calls them inside a database
+transaction, so an implementation that blocks wraps itself in `withContext(Dispatchers.IO)`. A writer proposes the
+head of an anchored event before it commits and confirms it afterwards; a crash in between leaves a pending
+proposal, which is what makes a lost confirm recoverable. The anchor keeps, for each aggregate, a confirmed head
+and a list of pending proposals (`AnchorView`). Here is one backed by a store of its own, such as another service
+or a separate database:
+
+```kotlin
+/** The anchor's own store: another service or a separate database. */
+interface HeadStore {
+    suspend fun load(key: String): AnchorView
+
+    /** Adds a pending head; refuses when the confirmed head is already at or past it. */
+    suspend fun addPending(
+        key: String,
+        head: ChainHead,
+    ): Boolean
+
+    /** Moves the confirmed head forward (never back) and drops pending heads at or before it. */
+    suspend fun confirmForward(
+        key: String,
+        head: ChainHead,
+    )
+}
+
+class StoreAnchor(
+    private val store: HeadStore,
+) : ChainAnchor {
+    override suspend fun view(
+        type: AggregateType,
+        id: AggregateId,
+    ): AnchorView = store.load("${type.value}/${id.value}")
+
+    override suspend fun propose(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) {
+        if (!store.addPending("${type.value}/${id.value}", head)) {
+            throw ChainHeadMovedException(type, id, head.sequence)
+        }
+    }
+
+    override suspend fun confirm(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) = store.confirmForward("${type.value}/${id.value}", head)
+}
+```
+
+An implementation has to follow these rules:
+
+- **`confirm` is monotonic.** Confirming at or before the confirmed head leaves the head alone (it still drops
+  the pending proposals at or before it). Never move the confirmed head backwards.
+- **`propose` never replaces another proposal.** Several can be pending for one sequence, because a writer that
+  lost a race leaves its proposal behind.
+- **`propose` refuses a sequence at or before the confirmed head** by throwing `ChainHeadMovedException`. The
+  manager treats it as a conflict and retries the command.
+- Reads help too: a reader that finds the database's last anchored event among the anchor's pending proposals
+  confirms it, so a lost confirm heals itself. This is best-effort, and a failure doesn't fail the read.
+
+**Rules for the aggregate.**
+
+- Every accepted command must raise at least one event; a chained command that raises none fails with
+  `IllegalStateException`, because there would be no link to carry the new state.
+- State must round-trip exactly: what the repository reads back after a save has to serialize to the same JSON as
+  what was saved. If not, the write rolls back with `StateDoesNotRoundTripException` (never retried).
+- A chained command can't run inside an outer transaction (`jdbc.transaction Ellipsis`): the anchor can't be
+  called while one is open. Calling it there fails with `IllegalStateException`.
+- Chained events' timestamps are stored truncated to microseconds, which is what Postgres keeps, so the stored
+  value is the one the link was computed over.
+
+**Cost and races.** A chained load reads the aggregate's events as well as its state and rehashes them, so it costs
+an extra query and a rehash that grows with the aggregate's history. A chained read takes a consistent snapshot
+(the aggregate's version is read before and after its events and state). An anchored command makes two anchor
+calls, a propose and a confirm, on top of its database work. Writers racing on one aggregate never raise a
+false tamper alarm; they retry like any other conflict, and `maxConflictRetries` (default 5) is the budget. With
+many writers on one aggregate at once, raise it. That applies to unchained managers too.
 
 ### Event serialization and schema migrations
 
@@ -1772,10 +1978,31 @@ failure in a specific spot to show up.
   an outer transaction that changed several aggregates in a racing order, and only matters for very long
   histories.
 
+**Chaining**
+
+- **Chaining isn't supported by the SQLDelight backend or event-only aggregates.** Only `AggregateManager` with
+  the Postgres backend can chain.
+
 **Process managers**
 
 - **A process manager can't be started again after `stop()`.** `start()` then does nothing. Build a new one (an
   `EventReactor` can be started again).
+
+## Upgrading from 0.4
+
+0.5.0 adds [inline projections](#inline-projections) and [tamper-evident aggregates](#tamper-evident-aggregates).
+Nothing changes for an existing `AggregateManager` unless you opt in, but the event table needs two nullable
+columns. Add them before deploying:
+
+<!-- not-compiled -->
+```sql
+ALTER TABLE ddd_domain_event ADD COLUMN chain_link BYTEA CHECK (octet_length(chain_link) = 32);
+ALTER TABLE ddd_domain_event ADD COLUMN state_hash BYTEA CHECK (octet_length(state_hash) = 32);
+```
+
+Existing events keep null in both. A manager with `chaining` refuses an aggregate whose events have no links
+(`ChainTamperedException`, reason `UNCHAINED_EVENT`), so turn chaining on only for new aggregate types, or for
+aggregates you start from scratch.
 
 ## Upgrading from 0.3
 
