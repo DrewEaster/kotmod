@@ -6,8 +6,8 @@ import io.kotmod.ChainHeadMovedException
 
 /**
  * An in-memory [ChainAnchor] that follows an anchor's rules: [propose] only past the confirmed head (else
- * [ChainHeadMovedException]); several proposals for one sequence can be pending at once; [confirm] sets the
- * confirmed head and drops every pending proposal at or before it.
+ * [ChainHeadMovedException]); several proposals for one sequence can be pending at once; [confirm] moves the
+ * confirmed head forward only, and drops every pending proposal at or before the confirmed sequence.
  *
  * It records every call in [calls], runs [onCall] at the start of every call, can be told to fail [propose] or
  * [confirm], and can hide a pending proposal from the next few [view] results.
@@ -111,7 +111,8 @@ class FakeAnchor : ChainAnchor {
         synchronized(this) {
             recorded += Call("confirm", type, id, head)
             failConfirm?.let { throw it }
-            confirmedHeads[Key(type, id)] = head
+            val current = confirmedHeads[Key(type, id)]
+            if (current == null || head.sequence > current.sequence) confirmedHeads[Key(type, id)] = head
             pendingHeads[Key(type, id)]?.removeAll { it.sequence <= head.sequence }
         }
     }

@@ -48,7 +48,13 @@ interface ChainAnchor {
         head: ChainHead,
     )
 
-    /** Makes [head] the confirmed head of [type]/[id] and drops every pending proposal at or before its sequence. */
+    /**
+     * Makes [head] the confirmed head of [type]/[id] and drops every pending proposal at or before its sequence.
+     *
+     * Confirming is monotonic: confirming at or before the current confirmed sequence leaves the confirmed head
+     * unchanged (implementations must never move it backwards), but still drops the pending proposals at or before
+     * `head.sequence`. A late confirm, from a writer or a reader that lost a race, is therefore harmless.
+     */
     suspend fun confirm(
         type: AggregateType,
         id: AggregateId,

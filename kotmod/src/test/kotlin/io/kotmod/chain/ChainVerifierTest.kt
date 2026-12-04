@@ -10,6 +10,7 @@ import io.kotmod.EventId
 import io.kotmod.SerializedEvent
 import io.kotmod.StoredChainEvent
 import kotlinx.coroutines.test.runTest
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -327,5 +328,84 @@ class ChainVerifierTest {
             assertEquals(3, e.sequence)
             anchor.propose(type, id, ChainHead(4, Link(ByteArray(32) { 4 })))
             assertEquals(listOf(ChainHead(4, Link(ByteArray(32) { 4 }))), anchor.pending(type, id))
+        }
+
+    @Test
+    fun `the fake anchor never moves its confirmed head backwards`() =
+        runTest {
+            val anchor = FakeAnchor()
+            val three = ChainHead(3, Link(ByteArray(32) { 3 }))
+            val five = ChainHead(5, Link(ByteArray(32) { 5 }))
+            anchor.propose(type, id, three)
+            anchor.propose(type, id, five)
+            anchor.confirm(type, id, five)
+            anchor.propose(type, id, ChainHead(6, Link(ByteArray(32) { 6 })))
+
+            anchor.confirm(type, id, three)
+
+            assertEquals(five, anchor.confirmed(type, id))
+            assertEquals(listOf(ChainHead(6, Link(ByteArray(32) { 6 }))), anchor.pending(type, id))
+        }
+
+    @Test
+    fun `a reader's late confirm does not wind the anchor back`() =
+        runTest {
+            val longer = chain(Sealed(1), Ticked(2), Sealed(3), Ticked(4), Sealed(5))
+            var stored = longer.take(3)
+            val anchor = FakeAnchor()
+            anchor.setConfirmed(type, id, head(longer[0]))
+            anchor.propose(type, id, head(longer[2]))
+            var writerDone = false
+            anchor.onCall = { name ->
+                if (name == "confirm" && !writerDone) {
+                    writerDone = true
+                    anchor.propose(type, id, head(longer[4]))
+                    stored = longer
+                    anchor.confirm(type, id, head(longer[4]))
+                }
+            }
+            val load: suspend () -> Pair<List<StoredChainEvent>, Link?> = { stored to stored.last().stateHash }
+
+            assertEquals(Verified(head(longer[2])), verifier(anchor).verify(id, load))
+            assertEquals(head(longer[4]), anchor.confirmed(type, id))
+
+            assertEquals(Verified(head(longer[4])), verifier(anchor).verify(id, load))
+        }
+
+    @Test
+    fun `a failing healing confirm still verifies`() =
+        runTest {
+            val events = chain(Sealed(1), Sealed(2))
+            val anchor = FakeAnchor()
+            anchor.propose(type, id, head(events[1]))
+            anchor.failConfirm = IllegalStateException("anchor unavailable")
+
+            assertEquals(Verified(head(events[1])), verifier(anchor).verify(id, db(events)))
+            assertNull(anchor.confirmed(type, id))
+            assertEquals(listOf(head(events[1])), anchor.pending(type, id))
+        }
+
+    @Test
+    fun `cancellation during the healing confirm is not swallowed`() =
+        runTest {
+            val events = chain(Sealed(1))
+            val anchor = FakeAnchor()
+            anchor.propose(type, id, head(events[0]))
+            anchor.failConfirm = CancellationException("cancelled")
+
+            assertFailsWith<CancellationException> { verifier(anchor).verify(id, db(events)) }
+        }
+
+    @Test
+    fun `of two proposals at one sequence the one matching the database is confirmed`() =
+        runTest {
+            val events = chain(Sealed(1), Sealed(2))
+            val anchor = FakeAnchor()
+            anchor.propose(type, id, ChainHead(2, Link(ByteArray(32) { 5 })))
+            anchor.propose(type, id, head(events[1]))
+
+            assertEquals(Verified(head(events[1])), verifier(anchor).verify(id, db(events)))
+            assertEquals(head(events[1]), anchor.confirmed(type, id))
+            assertEquals(emptyList(), anchor.pending(type, id))
         }
 }

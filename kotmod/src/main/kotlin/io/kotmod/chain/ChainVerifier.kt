@@ -7,6 +7,7 @@ import io.kotmod.DataSerializationContext
 import io.kotmod.DomainEvent
 import io.kotmod.StoredChainEvent
 import org.slf4j.LoggerFactory
+import kotlin.coroutines.cancellation.CancellationException
 
 private val log = LoggerFactory.getLogger("io.kotmod.chain.ChainVerifier")
 
@@ -69,11 +70,28 @@ internal class ChainVerifier<E : DomainEvent>(
             val anchored = lastAnchoredAfter(events, confirmed?.sequence ?: 0) ?: return Verified(last)
             val head = ChainHead(anchored.sequence, anchored.link!!)
             if (head in view.pending) {
-                anchor.confirm(type, id, head)
+                confirmBestEffort(id, head)
                 return Verified(last)
             }
         }
         tampered(id, TamperReason.ANCHORED_EVENT_NOT_PROPOSED, "no proposal matches the last anchoring event after $maxAnchorRereads reads")
+    }
+
+    /**
+     * Confirms a proposal the database already holds. The chain is verified by then, so a failure is only logged:
+     * the proposal stays pending and the next reader confirms it.
+     */
+    private suspend fun confirmBestEffort(
+        id: AggregateId,
+        head: ChainHead,
+    ) {
+        try {
+            anchor.confirm(type, id, head)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn("Confirming the chain head {} of {}/{} failed; the next read confirms it", head.sequence, type.value, id.value, e)
+        }
     }
 
     /** Runs the checks that need only the database; returns the last event's head. */
