@@ -80,3 +80,13 @@ class ChainHeadMovedException(
     val aggregateId: AggregateId,
     val sequence: Long,
 ) : DddException("The chain head of ${aggregateType.value}/${aggregateId.value} is already confirmed at or past $sequence")
+
+/**
+ * Thrown by a chained [AggregateManager] when the state it saved reads back from the [Repository] differently,
+ * so the state's fingerprint would not match the chain. The write rolls back. Never retried: the repository or the
+ * state's serializer drops or changes something.
+ */
+class StateDoesNotRoundTripException(
+    val aggregateType: AggregateType,
+    val aggregateId: AggregateId,
+) : DddException("The state of ${aggregateType.value}/${aggregateId.value} does not read back as it was saved")

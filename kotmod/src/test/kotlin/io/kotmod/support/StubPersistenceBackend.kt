@@ -39,14 +39,46 @@ class StubPersistenceBackend<E : DomainEvent> : DomainPersistenceBackend<E> {
     /** The next this-many `saveMeta` calls throw [OptimisticConcurrencyException], to simulate a concurrent writer. */
     var conflictsToInject = 0
 
+    private val participants = mutableListOf<() -> () -> Unit>()
+
+    /**
+     * Enlists another store in this backend's transactions: [snapshot] runs when the outermost transaction opens
+     * and returns how to restore that snapshot, which runs if the transaction fails.
+     */
+    fun enlist(snapshot: () -> () -> Unit) {
+        participants += snapshot
+    }
+
     override fun <R> inTransaction(block: () -> R): R {
         transactionDepth++
+        val restores = if (transactionDepth == 1) listOf(snapshot()) + participants.map { it() } else emptyList()
         try {
             val result = block()
             if (transactionDepth == 1) transactionsCommitted++
             return result
+        } catch (e: Throwable) {
+            // Roll back like a database: the outermost transaction's failure undoes everything it wrote.
+            restores.forEach { it() }
+            throw e
         } finally {
             transactionDepth--
+        }
+    }
+
+    private fun snapshot(): () -> Unit {
+        val metas = this.metas.toMap()
+        val events = this.events.toList()
+        val commands = this.commands.toMap()
+        val lastSequences = this.lastSequences.toMap()
+        return {
+            this.metas.clear()
+            this.metas.putAll(metas)
+            this.events.clear()
+            this.events.addAll(events)
+            this.commands.clear()
+            this.commands.putAll(commands)
+            this.lastSequences.clear()
+            this.lastSequences.putAll(lastSequences)
         }
     }
 
