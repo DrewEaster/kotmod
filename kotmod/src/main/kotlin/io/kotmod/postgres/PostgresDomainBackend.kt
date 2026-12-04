@@ -189,8 +189,7 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
             conn
                 .prepareStatement(
                     "SELECT aggregate_sequence, event_id, event_type, event_version, event_payload, " +
-                        "(extract(epoch FROM event_timestamp) * 1000000)::bigint AS timestamp_micros, " +
-                        "chain_link, state_hash FROM ddd_domain_event " +
+                        "event_timestamp, chain_link, state_hash FROM ddd_domain_event " +
                         "WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY aggregate_sequence",
                 ).use { ps ->
                     ps.setString(1, type.value)
@@ -208,7 +207,7 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
                                             version = rs.getInt("event_version"),
                                             payload = rs.getString("event_payload"),
                                         ),
-                                    timestampMicros = rs.getLong("timestamp_micros"),
+                                    timestampMicros = rs.getObject("event_timestamp", OffsetDateTime::class.java).toEpochMicros(),
                                     link = rs.getBytes("chain_link")?.let(::Link),
                                     stateHash = rs.getBytes("state_hash")?.let(::Link),
                                 )
@@ -283,6 +282,9 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
             }
         }
     }
+
+    /** Epoch microseconds, exact: Postgres stores timestamps at microsecond precision. */
+    private fun OffsetDateTime.toEpochMicros(): Long = Math.addExact(Math.multiplyExact(toEpochSecond(), 1_000_000L), (nano / 1_000).toLong())
 
     private companion object {
         const val UNIQUE_VIOLATION = "23505"
