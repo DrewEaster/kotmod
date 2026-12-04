@@ -11,6 +11,9 @@ import io.kotmod.ChainHeadMovedException
  *
  * It records every call in [calls], runs [onCall] at the start of every call, can be told to fail [propose] or
  * [confirm], and can hide a pending proposal from the next few [view] results.
+ *
+ * It is safe to call from several threads at once: its state is read and changed only while holding its lock, and
+ * [onCall] runs outside the lock so a hook may suspend.
  */
 class FakeAnchor : ChainAnchor {
     /** One call made to the anchor; [head] is null for `view`. */
@@ -32,12 +35,15 @@ class FakeAnchor : ChainAnchor {
     private val recorded = mutableListOf<Call>()
 
     /** Run at the start of every call, before anything else; receives the call's name. */
+    @Volatile
     var onCall: suspend (name: String) -> Unit = {}
 
     /** When set, [propose] throws it instead of recording the proposal. */
+    @Volatile
     var failPropose: Throwable? = null
 
     /** When set, [confirm] throws it instead of confirming. */
+    @Volatile
     var failConfirm: Throwable? = null
 
     /** Every call made so far, in order. */
