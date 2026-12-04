@@ -31,6 +31,7 @@ import java.sql.SQLException
 import java.sql.Types
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
+import java.time.temporal.ChronoUnit
 import kotlin.time.toJavaInstant
 import kotlin.time.toKotlinInstant
 import kotlin.use
@@ -168,10 +169,10 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
                         ps.setString(7, serialized.type)
                         ps.setInt(8, serialized.version)
                         ps.setString(9, serialized.payload)
-                        ps.setObject(
-                            10,
-                            OffsetDateTime.ofInstant(metadata.timestamp.toJavaInstant(), ZoneOffset.UTC),
-                        )
+                        // Postgres keeps microseconds and rounds the rest; a chained event's link hashes the
+                        // timestamp truncated to microseconds, so it is stored truncated.
+                        val timestamp = metadata.timestamp.toJavaInstant().let { if (chained != null) it.truncatedTo(ChronoUnit.MICROS) else it }
+                        ps.setObject(10, OffsetDateTime.ofInstant(timestamp, ZoneOffset.UTC))
                         ps.setBytes(11, chained?.link?.bytes)
                         ps.setBytes(12, chained?.stateHash?.bytes)
                         ps.addBatch()
