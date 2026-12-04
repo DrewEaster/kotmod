@@ -811,11 +811,11 @@ the check.
 **Writing an anchor.** `ChainAnchor` has four `suspend` functions. kotmod never calls them inside a database
 transaction, so an implementation that blocks wraps itself in `withContext(Dispatchers.IO)`. A writer proposes the
 head of an anchored event before it commits and confirms it afterwards; a crash in between leaves a pending
-proposal, which is what makes a lost confirm recoverable. When the write definitely did not commit (it failed
-before its commit was issued, a lost version check for example), the writer withdraws the proposal instead. When
-the commit itself fails, the write may have committed, so the proposal stays pending. The anchor keeps, for each aggregate, a confirmed head
-and a list of pending proposals (`AnchorView`). Here is one backed by a store of its own, such as another service
-or a separate database:
+proposal, which is what makes a lost confirm recoverable. When the write definitely did not commit (`propose`
+itself threw, or the write failed before its commit was issued, a lost version check for example), the writer
+withdraws the proposal instead. When the commit itself fails, the write may have committed, so the proposal stays
+pending. The anchor keeps, for each aggregate, a confirmed head and a list of pending proposals (`AnchorView`). Here
+is one backed by a store of its own, such as another service or a separate database:
 
 ```kotlin
 /** The anchor's own store: another service or a separate database. */

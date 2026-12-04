@@ -86,7 +86,8 @@ interface ChainAnchor {
 
     /**
      * Removes [head] from the pending proposals of [type]/[id]. kotmod calls it only for a proposal whose write it
-     * knows did not commit; a write whose outcome is unknown (the commit itself failed) leaves its proposal pending.
+     * knows did not commit, including one whose [propose] threw (it may have been stored); a write whose outcome is
+     * unknown (the commit itself failed) leaves its proposal pending.
      *
      * A no-op when [head] isn't pending: unknown, already withdrawn, or at or before the confirmed head. It is
      * idempotent and never touches the confirmed head.

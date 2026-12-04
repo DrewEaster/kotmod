@@ -46,6 +46,10 @@ class FakeAnchor : ChainAnchor {
     @Volatile
     var failPropose: Throwable? = null
 
+    /** When set, [propose] stores the proposal and then throws it, as if the answer were lost. */
+    @Volatile
+    var failProposeAfterStoring: Throwable? = null
+
     /** When set, [confirm] throws it instead of confirming. */
     @Volatile
     var failConfirm: Throwable? = null
@@ -126,6 +130,7 @@ class FakeAnchor : ChainAnchor {
             if (confirmed != null && head.sequence <= confirmed.sequence) throw ChainHeadMovedException(type, id, head.sequence)
             pendingHeads.getOrPut(Key(type, id)) { mutableListOf() } += head
             proposedHeads.getOrPut(Key(type, id)) { mutableListOf() } += head
+            failProposeAfterStoring?.let { throw it }
         }
     }
 

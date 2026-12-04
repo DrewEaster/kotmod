@@ -233,6 +233,20 @@ class AggregateManagerChainTest {
         }
 
     @Test
+    fun `a propose that fails after storing is withdrawn, and its failure propagates`() =
+        runTest {
+            val lost = IllegalStateException("answer lost")
+            anchor.failProposeAfterStoring = lost
+
+            assertPropagated(lost, assertFailsWith<IllegalStateException> { orders.handle(id, PlaceOrder("book")) })
+
+            assertEquals(1, proposals().size)
+            assertEquals(proposals(), anchor.withdrawn(type, id))
+            assertEquals(emptyList(), anchor.pending(type, id))
+            assertEquals(0, backend.transactionsCommitted)
+        }
+
+    @Test
     fun `a failing confirm still accepts, and the next load confirms`() =
         runTest {
             anchor.failConfirm = IllegalStateException("anchor down")
@@ -472,6 +486,8 @@ class AggregateManagerChainTest {
 
             assertEquals(CommandResult.Accepted(ShippedOrder("book+")), result)
             assertEquals(2, decisions)
+            assertEquals(1, anchor.calls.count { it.name == "withdraw" }, "the refused proposal is withdrawn, a no-op")
+            assertEquals(emptyList(), anchor.withdrawn(type, id))
             assertEquals(listOf(1L, 2L, 3L), backend.events.map { it.metadata.sequence })
             assertEquals(head(3), anchor.confirmed(type, id))
             assertEquals(ShippedOrder("book+"), orders.verifiedState(id))

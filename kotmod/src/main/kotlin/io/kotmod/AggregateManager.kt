@@ -47,7 +47,7 @@ private val log = LoggerFactory.getLogger(AggregateManager::class.java)
  * - **Write** links each new event to the one before and to the new state's fingerprint. Before the transaction, the
  *   head of the last new event that [Chaining.anchors] is proposed to the anchor; inside it, the saved state must
  *   read back with the same fingerprint ([StateDoesNotRoundTripException]); after it, the head is confirmed. If the
- *   transaction fails before its commit is issued, the head is withdrawn instead; if the commit itself fails, the
+ *   transaction fails before its commit is issued, the head is withdrawn instead (as it is when the propose fails); if the commit itself fails, the
  *   head stays pending, since the write may have committed.
  *
  * A chained manager never runs inside an outer transaction, so the anchor is never called with a transaction open.
@@ -268,8 +268,16 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
                     check(write.stateHash == current) { "a chained command that changes state must raise an anchored event" }
                 }
 
-                // Propose before the write, with no transaction open; a failure propagates and nothing is written.
-                write.anchoredHead?.let { chaining.anchor.propose(aggregateType, id, it) }
+                // Propose before the write, with no transaction open; a failure propagates and nothing is written. The
+                // proposal may have been stored before the failure, so it is withdrawn (a no-op if it wasn't).
+                write.anchoredHead?.let { head ->
+                    try {
+                        chaining.anchor.propose(aggregateType, id, head)
+                    } catch (e: Throwable) {
+                        withdrawBestEffort(chaining, id, head)
+                        throw e
+                    }
+                }
 
                 // Phase 3: Write — tight transaction
                 // A failure raised by the body means the commit was never issued, so the proposal is withdrawn. A
