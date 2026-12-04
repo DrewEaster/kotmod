@@ -11,6 +11,8 @@ import io.kotmod.DomainPersistenceBackend
 import io.kotmod.DomainEvent
 import io.kotmod.OptimisticConcurrencyException
 import io.kotmod.PendingEvent
+import io.kotmod.SerializedEvent
+import io.kotmod.StoredChainEvent
 import kotlin.time.toKotlinInstant
 
 class StubPersistenceBackend<E : DomainEvent> : DomainPersistenceBackend<E> {
@@ -37,14 +39,55 @@ class StubPersistenceBackend<E : DomainEvent> : DomainPersistenceBackend<E> {
     /** The next this-many `saveMeta` calls throw [OptimisticConcurrencyException], to simulate a concurrent writer. */
     var conflictsToInject = 0
 
+    /** When set, the next outermost commit throws it after its body has returned, and rolls back. */
+    var failNextCommit: Throwable? = null
+
+    private val participants = mutableListOf<() -> () -> Unit>()
+
+    /**
+     * Enlists another store in this backend's transactions: [snapshot] runs when the outermost transaction opens
+     * and returns how to restore that snapshot, which runs if the transaction fails.
+     */
+    fun enlist(snapshot: () -> () -> Unit) {
+        participants += snapshot
+    }
+
     override fun <R> inTransaction(block: () -> R): R {
         transactionDepth++
+        val restores = if (transactionDepth == 1) listOf(snapshot()) + participants.map { it() } else emptyList()
         try {
             val result = block()
-            if (transactionDepth == 1) transactionsCommitted++
+            if (transactionDepth == 1) {
+                failNextCommit?.let {
+                    failNextCommit = null
+                    throw it
+                }
+                transactionsCommitted++
+            }
             return result
+        } catch (e: Throwable) {
+            // Roll back like a database: the outermost transaction's failure undoes everything it wrote.
+            restores.forEach { it() }
+            throw e
         } finally {
             transactionDepth--
+        }
+    }
+
+    private fun snapshot(): () -> Unit {
+        val metas = this.metas.toMap()
+        val events = this.events.toList()
+        val commands = this.commands.toMap()
+        val lastSequences = this.lastSequences.toMap()
+        return {
+            this.metas.clear()
+            this.metas.putAll(metas)
+            this.events.clear()
+            this.events.addAll(events)
+            this.commands.clear()
+            this.commands.putAll(commands)
+            this.lastSequences.clear()
+            this.lastSequences.putAll(lastSequences)
         }
     }
 
@@ -96,6 +139,27 @@ class StubPersistenceBackend<E : DomainEvent> : DomainPersistenceBackend<E> {
         recordWrite("appendEvents")
         this.events.addAll(events)
     }
+
+    override fun loadChain(
+        type: AggregateType,
+        id: AggregateId,
+    ): List<StoredChainEvent> =
+        events
+            .filter { it.metadata.aggregateType == type && it.metadata.aggregateId == id }
+            .sortedBy { it.metadata.sequence }
+            .map {
+                val timestamp = it.metadata.timestamp
+                StoredChainEvent(
+                    sequence = it.metadata.sequence,
+                    eventId = it.metadata.eventId,
+                    causationId = it.metadata.causationId,
+                    correlationId = it.metadata.correlationId,
+                    serialized = it.chained?.serialized ?: SerializedEvent(it.event::class.simpleName!!, 1, it.event.toString()),
+                    timestampMicros = timestamp.epochSeconds * 1_000_000 + timestamp.nanosecondsOfSecond / 1_000,
+                    link = it.chained?.link,
+                    stateHash = it.chained?.stateHash,
+                )
+            }
 
     override fun findHandledCommand(
         type: AggregateType,

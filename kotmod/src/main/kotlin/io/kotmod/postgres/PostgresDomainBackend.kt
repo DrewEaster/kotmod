@@ -21,6 +21,9 @@ import io.kotmod.EventMetadata
 import io.kotmod.PersistedEvent
 import io.kotmod.SequenceCheck
 import io.kotmod.SerializedEvent
+import io.kotmod.StoredChainEvent
+import io.kotmod.chain.Link
+import io.kotmod.chain.epochMicros
 import io.kotmod.process.ProcessEventSerialization
 import java.sql.Connection
 import java.sql.ResultSet
@@ -28,6 +31,7 @@ import java.sql.SQLException
 import java.sql.Types
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
+import java.time.temporal.ChronoUnit
 import kotlin.time.toJavaInstant
 import kotlin.time.toKotlinInstant
 import kotlin.use
@@ -144,12 +148,13 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
                 .prepareStatement(
                     "INSERT INTO ddd_domain_event " +
                         "(aggregate_type, aggregate_id, aggregate_sequence, causation_id, correlation_id, event_id, " +
-                        " event_type, event_version, event_payload, event_timestamp) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " event_type, event_version, event_payload, event_timestamp, chain_link, state_hash) " +
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ).use { ps ->
                     for (pending in events) {
                         val metadata = pending.metadata
-                        val serialized = serialization.serialize(pending.event)
+                        val chained = pending.chained
+                        val serialized = chained?.serialized ?: serialization.serialize(pending.event)
                         ps.setString(1, metadata.aggregateType.value)
                         ps.setString(2, metadata.aggregateId.value)
                         ps.setLong(3, metadata.sequence)
@@ -164,16 +169,57 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
                         ps.setString(7, serialized.type)
                         ps.setInt(8, serialized.version)
                         ps.setString(9, serialized.payload)
-                        ps.setObject(
-                            10,
-                            OffsetDateTime.ofInstant(metadata.timestamp.toJavaInstant(), ZoneOffset.UTC),
-                        )
+                        // Postgres keeps microseconds and rounds the rest; a chained event's link hashes the
+                        // timestamp truncated to microseconds, so it is stored truncated.
+                        val timestamp = metadata.timestamp.toJavaInstant().let { if (chained != null) it.truncatedTo(ChronoUnit.MICROS) else it }
+                        ps.setObject(10, OffsetDateTime.ofInstant(timestamp, ZoneOffset.UTC))
+                        ps.setBytes(11, chained?.link?.toByteArray())
+                        ps.setBytes(12, chained?.stateHash?.toByteArray())
                         ps.addBatch()
                     }
                     ps.executeBatch()
                 }
         }
     }
+
+    // Process envelopes never belong to a chained aggregate, so visible() isn't applied here.
+    override fun loadChain(
+        type: AggregateType,
+        id: AggregateId,
+    ): List<StoredChainEvent> =
+        jdbc.withConnection { conn ->
+            conn
+                .prepareStatement(
+                    "SELECT aggregate_sequence, event_id, causation_id, correlation_id, event_type, event_version, " +
+                        "event_payload, event_timestamp, chain_link, state_hash FROM ddd_domain_event " +
+                        "WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY aggregate_sequence",
+                ).use { ps ->
+                    ps.setString(1, type.value)
+                    ps.setString(2, id.value)
+                    ps.executeQuery().use { rs ->
+                        val result = mutableListOf<StoredChainEvent>()
+                        while (rs.next()) {
+                            result +=
+                                StoredChainEvent(
+                                    sequence = rs.getLong("aggregate_sequence"),
+                                    eventId = EventId(rs.getString("event_id")),
+                                    causationId = CommandId(rs.getString("causation_id")),
+                                    correlationId = rs.getString("correlation_id")?.let(::CorrelationId),
+                                    serialized =
+                                        SerializedEvent(
+                                            type = rs.getString("event_type"),
+                                            version = rs.getInt("event_version"),
+                                            payload = rs.getString("event_payload"),
+                                        ),
+                                    timestampMicros = rs.getObject("event_timestamp", OffsetDateTime::class.java).let { epochMicros(it.toEpochSecond(), it.nano) },
+                                    link = rs.getBytes("chain_link")?.let(::Link),
+                                    stateHash = rs.getBytes("state_hash")?.let(::Link),
+                                )
+                        }
+                        result
+                    }
+                }
+        }
 
     override fun findHandledCommand(
         type: AggregateType,

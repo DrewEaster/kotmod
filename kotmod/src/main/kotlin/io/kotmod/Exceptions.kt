@@ -58,3 +58,38 @@ class RejectionDeserializationException(
             "can't be read; keep renamed rejection classes readable with @SerialName",
         cause,
     )
+
+/**
+ * Thrown when an aggregate's stored hash chain fails verification: an event, the state or the chain's head was
+ * changed, removed or wound back outside kotmod. Never retried. [reason] says which check failed.
+ */
+class ChainTamperedException(
+    val aggregateType: AggregateType,
+    val aggregateId: AggregateId,
+    val reason: io.kotmod.chain.TamperReason,
+    detail: String,
+) : DddException("Chain of ${aggregateType.value}/${aggregateId.value} failed verification: $reason ($detail)")
+
+/**
+ * The chain's head moved under a writer or a reader of a chained aggregate: another writer won the race.
+ * [AggregateManager.handle] retries it like an optimistic-concurrency conflict; it is never a tamper alarm.
+ *
+ * Thrown by a [io.kotmod.chain.ChainAnchor]'s `propose` when the anchor already holds a confirmed head at or past
+ * [sequence], and by a chained [AggregateManager]'s verified read when the stored chain kept gaining anchored events
+ * faster than their proposals showed in the anchor; [sequence] is then the last such event's sequence.
+ */
+class ChainHeadMovedException(
+    val aggregateType: AggregateType,
+    val aggregateId: AggregateId,
+    val sequence: Long,
+) : DddException("The chain head of ${aggregateType.value}/${aggregateId.value} moved on at or past $sequence")
+
+/**
+ * Thrown by a chained [AggregateManager] when the state it saved reads back from the [Repository] differently,
+ * so the state's fingerprint would not match the chain. The write rolls back. Never retried: the repository or the
+ * state's serializer drops or changes something.
+ */
+class StateDoesNotRoundTripException(
+    val aggregateType: AggregateType,
+    val aggregateId: AggregateId,
+) : DddException("The state of ${aggregateType.value}/${aggregateId.value} does not read back as it was saved")

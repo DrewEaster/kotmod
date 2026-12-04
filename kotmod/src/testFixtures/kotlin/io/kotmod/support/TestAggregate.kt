@@ -17,8 +17,10 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 
+@Serializable
 sealed interface Order : AggregateState<Order, OrderCommand, OrderEvent, OrderRejection>
 
+@Serializable
 data class PendingOrder(
     val name: String,
 ) : Order {
@@ -31,6 +33,7 @@ data class PendingOrder(
         }
 }
 
+@Serializable
 data class ShippedOrder(
     val name: String,
 ) : Order {
@@ -42,6 +45,7 @@ data class ShippedOrder(
         }
 }
 
+@Serializable
 data class CancelledOrder(
     val name: String,
     val reason: String,
@@ -94,6 +98,9 @@ data object OrderNotFound : OrderRejection
 data class OrderNotPending(
     val actual: String,
 ) : OrderRejection
+
+/** Serializes the order's state, for chained managers' state fingerprint. */
+val orderStateSerializer: KSerializer<Order> = Order.serializer()
 
 typealias OrderOutcome = Outcome<Order, OrderEvent, OrderRejection>
 
