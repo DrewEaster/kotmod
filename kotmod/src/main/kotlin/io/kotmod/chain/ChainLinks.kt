@@ -2,6 +2,8 @@ package io.kotmod.chain
 
 import io.kotmod.AggregateId
 import io.kotmod.AggregateType
+import io.kotmod.CommandId
+import io.kotmod.CorrelationId
 import io.kotmod.EventId
 import io.kotmod.SerializedEvent
 import kotlinx.serialization.KSerializer
@@ -64,9 +66,14 @@ class Link(
  *
  * ```
  * link = SHA-256(utf8("kotmod-chain-v1") ‖ previous(32) ‖ lp(type) ‖ lp(id) ‖ u64be(sequence) ‖ lp(eventId)
+ *   ‖ lp(causationId) ‖ correlation
  *   ‖ lp(serialized.type) ‖ u32be(serialized.version) ‖ lp(serialized.payload) ‖ i64be(timestampMicros) ‖ stateHash(32))
+ * correlation = u8(0) when there is no correlation id, else u8(1) ‖ lp(correlationId)
  * lp(s) = u32be(utf8(s).size) ‖ utf8(s)
  * ```
+ *
+ * The causation id is the id of the command that raised the event, so the chain also commits to which commands
+ * were accepted.
  */
 object ChainLinks {
     private const val DOMAIN = "kotmod-chain-v1"
@@ -78,6 +85,8 @@ object ChainLinks {
         id: AggregateId,
         sequence: Long,
         eventId: EventId,
+        causationId: CommandId,
+        correlationId: CorrelationId?,
         serialized: SerializedEvent,
         timestampMicros: Long,
         stateHash: Link,
@@ -89,6 +98,13 @@ object ChainLinks {
         digest.lengthPrefixed(id.value)
         digest.update(ByteBuffer.allocate(8).putLong(sequence).array())
         digest.lengthPrefixed(eventId.value)
+        digest.lengthPrefixed(causationId.value)
+        if (correlationId == null) {
+            digest.update(0.toByte())
+        } else {
+            digest.update(1.toByte())
+            digest.lengthPrefixed(correlationId.value)
+        }
         digest.lengthPrefixed(serialized.type)
         digest.update(ByteBuffer.allocate(4).putInt(serialized.version).array())
         digest.lengthPrefixed(serialized.payload)

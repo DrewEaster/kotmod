@@ -4,6 +4,7 @@ import io.kotmod.AggregateId
 import io.kotmod.AggregateType
 import io.kotmod.ChainHeadMovedException
 import io.kotmod.ChainTamperedException
+import io.kotmod.CommandId
 import io.kotmod.DataSerializationContext
 import io.kotmod.DomainEvent
 import io.kotmod.EventId
@@ -64,7 +65,7 @@ class ChainVerifierTest {
     private fun relink(events: List<StoredChainEvent>): List<StoredChainEvent> {
         var previous = Link.ZERO
         return events.map { e ->
-            val link = ChainLinks.link(previous, type, id, e.sequence, e.eventId, e.serialized, e.timestampMicros, e.stateHash!!)
+            val link = ChainLinks.link(previous, type, id, e.sequence, e.eventId, e.causationId, e.correlationId, e.serialized, e.timestampMicros, e.stateHash!!)
             previous = link
             e.copy(link = link)
         }
@@ -75,7 +76,7 @@ class ChainVerifierTest {
         relink(
             events.mapIndexed { i, e ->
                 val sequence = i + 1L
-                StoredChainEvent(sequence, EventId("e-$sequence"), serialization.serialize(e), 1_000_000L * sequence, null, stateAfter(sequence))
+                StoredChainEvent(sequence, EventId("e-$sequence"), CommandId("c-$sequence"), null, serialization.serialize(e), 1_000_000L * sequence, null, stateAfter(sequence))
             },
         )
 

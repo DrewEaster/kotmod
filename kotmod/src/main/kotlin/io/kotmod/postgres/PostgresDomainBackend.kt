@@ -190,8 +190,8 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
         jdbc.withConnection { conn ->
             conn
                 .prepareStatement(
-                    "SELECT aggregate_sequence, event_id, event_type, event_version, event_payload, " +
-                        "event_timestamp, chain_link, state_hash FROM ddd_domain_event " +
+                    "SELECT aggregate_sequence, event_id, causation_id, correlation_id, event_type, event_version, " +
+                        "event_payload, event_timestamp, chain_link, state_hash FROM ddd_domain_event " +
                         "WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY aggregate_sequence",
                 ).use { ps ->
                     ps.setString(1, type.value)
@@ -203,6 +203,8 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
                                 StoredChainEvent(
                                     sequence = rs.getLong("aggregate_sequence"),
                                     eventId = EventId(rs.getString("event_id")),
+                                    causationId = CommandId(rs.getString("causation_id")),
+                                    correlationId = rs.getString("correlation_id")?.let(::CorrelationId),
                                     serialized =
                                         SerializedEvent(
                                             type = rs.getString("event_type"),

@@ -6,6 +6,7 @@ import io.kotmod.chain.ChainLinks
 import io.kotmod.chain.Chaining
 import io.kotmod.chain.FakeAnchor
 import io.kotmod.chain.Link
+import io.kotmod.chain.NoAnchor
 import io.kotmod.chain.TamperReason
 import io.kotmod.support.CancelOrder
 import io.kotmod.support.CancelledOrder
@@ -91,7 +92,18 @@ class AggregateManagerChainTest {
                 assertEquals(0, timestamp.nanosecondsOfSecond % 1_000, "the timestamp is truncated to microseconds")
                 assertEquals(kind.eventSerialization.serialize(stored.event), chained.serialized)
                 val micros = timestamp.epochSeconds * 1_000_000 + timestamp.nanosecondsOfSecond / 1_000
-                val expected = ChainLinks.link(previous, type, id, stored.metadata.sequence, stored.metadata.eventId, chained.serialized, micros, chained.stateHash)
+                val expected = ChainLinks.link(
+                        previous,
+                        type,
+                        id,
+                        stored.metadata.sequence,
+                        stored.metadata.eventId,
+                        stored.metadata.causationId,
+                        stored.metadata.correlationId,
+                        chained.serialized,
+                        micros,
+                        chained.stateHash,
+                    )
                 assertEquals(expected, chained.link)
                 previous = chained.link
             }
@@ -322,5 +334,51 @@ class AggregateManagerChainTest {
             assertEquals(listOf(1L, 2L, 3L), backend.events.map { it.metadata.sequence })
             assertEquals(head(3), anchor.confirmed(type, id))
             assertEquals(ShippedOrder("book+"), orders.verifiedState(id))
+        }
+
+    @Test
+    fun `a recorded acceptance with no event of its command is tampering`() =
+        runTest {
+            orders.handle(id, PlaceOrder("book"), commandId = CommandId("c-1"))
+            backend.commands[StubPersistenceBackend.CommandKey(type, id, CommandId("forged"))] = HandledCommand.Accepted
+
+            val failure = assertFailsWith<ChainTamperedException> { orders.handle(id, ShipOrder, commandId = CommandId("forged")) }
+
+            assertEquals(TamperReason.COMMAND_HISTORY_MISMATCH, failure.reason)
+            assertEquals(1L, version())
+            assertEquals(1, backend.events.size)
+        }
+
+    @Test
+    fun `a command whose record was deleted is not decided again`() =
+        runTest {
+            orders = chained(anchor = NoAnchor)
+            orders.handle(id, PlaceOrder("book"), commandId = CommandId("c-1"))
+            backend.commands.clear()
+            var decisions = 0
+
+            val failure =
+                assertFailsWith<ChainTamperedException> {
+                    orders.handle(id, DecideWith { state -> decisions++; (state as PendingOrder).ship() }, commandId = CommandId("c-1"))
+                }
+
+            assertEquals(TamperReason.COMMAND_HISTORY_MISMATCH, failure.reason)
+            assertEquals(0, decisions)
+            assertEquals(1L, version())
+            assertEquals(1, backend.events.size)
+            assertEquals(0, backend.commands.size)
+        }
+
+    @Test
+    fun `each event is linked to its causation and correlation ids`() =
+        runTest {
+            orders.handle(id, PlaceOrder("book"), commandId = CommandId("c-1"), correlationId = CorrelationId("r-1"))
+
+            val stored = backend.loadChain(type, id).single()
+            assertEquals(CommandId("c-1"), stored.causationId)
+            assertEquals(CorrelationId("r-1"), stored.correlationId)
+            backend.events[0] = backend.events[0].let { it.copy(metadata = it.metadata.copy(correlationId = CorrelationId("r-2"))) }
+
+            assertEquals(TamperReason.LINK_MISMATCH, assertFailsWith<ChainTamperedException> { orders.verifiedState(id) }.reason)
         }
 }

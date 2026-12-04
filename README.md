@@ -748,6 +748,12 @@ rewrite every later row consistently, or who deletes the newest events and rewin
 them, leaves a valid, shorter chain that still verifies. Only an **anchor** catches that: it keeps the chain's
 head outside the database, so a rewritten or wound-back chain no longer matches it.
 
+Each event's link also commits to its causation id (the command that raised it) and its correlation id, so the
+command history is checked against the chain too: `handle` refuses to return a recorded acceptance for a command
+that raised no event in the chain, and refuses to decide again a command that has events in the chain but no
+record (`TamperReason.COMMAND_HISTORY_MISMATCH`). Recorded rejections are not covered by the chain: a rejection
+raises no event, so one that was forged, edited or deleted is not caught.
+
 Turn chaining on with `Chaining`. The state must be serializable, because its fingerprint is taken from its JSON
 (the quickstart's order states carry `@Serializable` for this):
 

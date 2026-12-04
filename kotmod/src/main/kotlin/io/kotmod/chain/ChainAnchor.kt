@@ -110,4 +110,10 @@ enum class TamperReason {
 
     /** The last anchoring event is past the confirmed head, and the anchor holds no matching proposal for it. */
     ANCHORED_EVENT_NOT_PROPOSED,
+
+    /**
+     * The command history disagrees with the chain: a command recorded as accepted has no event in the chain, or
+     * a command with events in the chain is not recorded.
+     */
+    COMMAND_HISTORY_MISMATCH,
 }

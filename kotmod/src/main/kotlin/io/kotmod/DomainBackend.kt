@@ -110,13 +110,15 @@ data class PersistedEvent(
 )
 
 /**
- * An event of one aggregate as stored, for verifying its hash chain: the exact [serialized] form, the event's
- * [timestampMicros] (epoch microseconds), and the [link] and [stateHash] stored with it, `null` for an event
- * written without chaining.
+ * An event of one aggregate as stored, for verifying its hash chain: its [causationId] (the command that raised it)
+ * and [correlationId], the exact [serialized] form, the event's [timestampMicros] (epoch microseconds), and the
+ * [link] and [stateHash] stored with it, `null` for an event written without chaining.
  */
 data class StoredChainEvent(
     val sequence: Long,
     val eventId: EventId,
+    val causationId: CommandId,
+    val correlationId: CorrelationId?,
     val serialized: SerializedEvent,
     val timestampMicros: Long,
     val link: Link?,

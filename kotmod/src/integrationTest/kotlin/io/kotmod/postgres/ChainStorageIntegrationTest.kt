@@ -4,6 +4,7 @@ import io.kotmod.AggregateId
 import io.kotmod.AggregateType
 import io.kotmod.ChainedForm
 import io.kotmod.CommandId
+import io.kotmod.CorrelationId
 import io.kotmod.EventId
 import io.kotmod.EventMetadata
 import io.kotmod.PendingEvent
@@ -30,9 +31,10 @@ class ChainStorageIntegrationTest : IntegrationTest() {
         aggregate: String,
         sequence: Long,
         chained: ChainedForm? = null,
+        correlationId: CorrelationId? = null,
         timestamp: Instant = Instant.parse("2026-10-06T10:00:00.123456Z"),
     ): PendingEvent<OrderEvent> = PendingEvent(
-        EventMetadata(EventId("$aggregate-$sequence"), order, AggregateId(aggregate), CommandId("cmd-$aggregate-$sequence"), null, timestamp, sequence),
+        EventMetadata(EventId("$aggregate-$sequence"), order, AggregateId(aggregate), CommandId("cmd-$aggregate-$sequence"), correlationId, timestamp, sequence),
         OrderPlaced("book"),
         chained,
     )
@@ -40,12 +42,14 @@ class ChainStorageIntegrationTest : IntegrationTest() {
     @Test
     fun `a chained event's links and serialized form are stored as given`() {
         val given = SerializedEvent("Hand", 7, """{"as":"given"}""")
-        backend.appendEvents(listOf(pending("o-1", 1, ChainedForm(given, link(1), link(2)))))
+        backend.appendEvents(listOf(pending("o-1", 1, ChainedForm(given, link(1), link(2)), CorrelationId("r-1"))))
 
         val stored = backend.loadChain(order, AggregateId("o-1")).single()
 
         assertEquals(1L, stored.sequence)
         assertEquals(EventId("o-1-1"), stored.eventId)
+        assertEquals(CommandId("cmd-o-1-1"), stored.causationId)
+        assertEquals(CorrelationId("r-1"), stored.correlationId)
         assertEquals(given, stored.serialized)
         assertEquals(link(1), stored.link)
         assertEquals(link(2), stored.stateHash)
@@ -60,6 +64,7 @@ class ChainStorageIntegrationTest : IntegrationTest() {
 
         assertNull(stored.link)
         assertNull(stored.stateHash)
+        assertNull(stored.correlationId)
         assertEquals(orderEventSerialization().serialize(OrderPlaced("book")), stored.serialized)
     }
 

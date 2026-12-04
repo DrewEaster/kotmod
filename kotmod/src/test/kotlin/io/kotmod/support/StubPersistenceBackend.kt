@@ -143,6 +143,8 @@ class StubPersistenceBackend<E : DomainEvent> : DomainPersistenceBackend<E> {
                 StoredChainEvent(
                     sequence = it.metadata.sequence,
                     eventId = it.metadata.eventId,
+                    causationId = it.metadata.causationId,
+                    correlationId = it.metadata.correlationId,
                     serialized = it.chained?.serialized ?: SerializedEvent(it.event::class.simpleName!!, 1, it.event.toString()),
                     timestampMicros = timestamp.epochSeconds * 1_000_000 + timestamp.nanosecondsOfSecond / 1_000,
                     link = it.chained?.link,

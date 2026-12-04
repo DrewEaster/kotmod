@@ -2,6 +2,8 @@ package io.kotmod.chain
 
 import io.kotmod.AggregateId
 import io.kotmod.AggregateType
+import io.kotmod.CommandId
+import io.kotmod.CorrelationId
 import io.kotmod.EventId
 import io.kotmod.SerializedEvent
 import kotlinx.serialization.Serializable
@@ -43,6 +45,8 @@ class ChainLinksTest {
         id: String = "o-1",
         sequence: Long = 1,
         eventId: String = "e-1",
+        causationId: String = "c-1",
+        correlationId: String? = null,
         eventType: String = "OrderPlaced",
         version: Int = 1,
         payload: String = """{"item":"book"}""",
@@ -55,6 +59,8 @@ class ChainLinksTest {
             AggregateId(id),
             sequence,
             EventId(eventId),
+            CommandId(causationId),
+            correlationId?.let(::CorrelationId),
             SerializedEvent(eventType, version, payload),
             timestamp,
             stateHash,
@@ -65,10 +71,23 @@ class ChainLinksTest {
         val expected =
             sha256(
                 "kotmod-chain-v1".toByteArray() + ByteArray(32) + lp("Order") + lp("o-1") + u64(1) + lp("e-1") +
+                    lp("c-1") + byteArrayOf(0) +
                     lp("OrderPlaced") + u32(1) + lp("""{"item":"book"}""") + i64(1_700_000_000_000_000) +
                     ByteArray(32) { 7 },
             )
         assertEquals(Link(expected), base())
+    }
+
+    @Test
+    fun `a correlation id is encoded after a marker byte`() {
+        val expected =
+            sha256(
+                "kotmod-chain-v1".toByteArray() + ByteArray(32) + lp("Order") + lp("o-1") + u64(1) + lp("e-1") +
+                    lp("c-1") + byteArrayOf(1) + lp("r-1") +
+                    lp("OrderPlaced") + u32(1) + lp("""{"item":"book"}""") + i64(1_700_000_000_000_000) +
+                    ByteArray(32) { 7 },
+            )
+        assertEquals(Link(expected), base(correlationId = "r-1"))
     }
 
     @Test
@@ -79,6 +98,9 @@ class ChainLinksTest {
         assertNotEquals(original, base(id = "o-2"))
         assertNotEquals(original, base(sequence = 2))
         assertNotEquals(original, base(eventId = "e-2"))
+        assertNotEquals(original, base(causationId = "c-2"))
+        assertNotEquals(original, base(correlationId = "r-1"))
+        assertNotEquals(base(correlationId = "r-1"), base(correlationId = "r-2"))
         assertNotEquals(original, base(eventType = "OrderShipped"))
         assertNotEquals(original, base(version = 2))
         assertNotEquals(original, base(payload = """{"item":"pen"}"""))

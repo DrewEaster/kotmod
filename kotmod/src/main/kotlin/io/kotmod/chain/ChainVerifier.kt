@@ -4,6 +4,7 @@ import io.kotmod.AggregateId
 import io.kotmod.AggregateType
 import io.kotmod.ChainHeadMovedException
 import io.kotmod.ChainTamperedException
+import io.kotmod.CommandId
 import io.kotmod.DataSerializationContext
 import io.kotmod.DomainEvent
 import io.kotmod.StoredChainEvent
@@ -97,6 +98,29 @@ internal class ChainVerifier<E : DomainEvent>(
     }
 
     /**
+     * Checks the command history of [commandId] against [events], a chain [verify] has verified and read in the same
+     * snapshot as [accepted]: a command recorded as accepted raised at least one event in the chain, and a command
+     * that isn't recorded raised none. A recorded rejection is not checked; the chain holds nothing of it.
+     *
+     * @param accepted whether the command is recorded as accepted; `false` when nothing is recorded for it.
+     * @throws ChainTamperedException with [TamperReason.COMMAND_HISTORY_MISMATCH] when they disagree.
+     */
+    fun checkCommandHistory(
+        id: AggregateId,
+        events: List<StoredChainEvent>,
+        commandId: CommandId,
+        accepted: Boolean,
+    ) {
+        val raised = events.any { it.causationId == commandId }
+        if (accepted && !raised) {
+            tampered(id, TamperReason.COMMAND_HISTORY_MISMATCH, "command ${commandId.value} is recorded as accepted but raised no event in the chain")
+        }
+        if (!accepted && raised) {
+            tampered(id, TamperReason.COMMAND_HISTORY_MISMATCH, "command ${commandId.value} raised events in the chain but is not recorded")
+        }
+    }
+
+    /**
      * Confirms a proposal the database already holds. The chain is verified by then, so a failure is only logged:
      * the proposal stays pending and the next reader confirms it.
      */
@@ -127,7 +151,7 @@ internal class ChainVerifier<E : DomainEvent>(
         }
         var previous = Link.ZERO
         for (e in events) {
-            val expected = ChainLinks.link(previous, type, id, e.sequence, e.eventId, e.serialized, e.timestampMicros, e.stateHash!!)
+            val expected = ChainLinks.link(previous, type, id, e.sequence, e.eventId, e.causationId, e.correlationId, e.serialized, e.timestampMicros, e.stateHash!!)
             if (expected != e.link) tampered(id, TamperReason.LINK_MISMATCH, "the link of event ${e.sequence} does not match its content")
             previous = expected
         }

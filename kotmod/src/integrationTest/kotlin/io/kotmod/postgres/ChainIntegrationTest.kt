@@ -150,6 +150,18 @@ class ChainIntegrationTest : IntegrationTest() {
         }
 
     @Test
+    fun `a command recorded as accepted by SQL with no event of its own fails`() =
+        runBlocking {
+            threeEvents()
+
+            execute("INSERT INTO ddd_command_history (aggregate_type, aggregate_id, command_id) VALUES ('Order', 'o-1', 'forged')")
+
+            val failure = assertFailsWith<ChainTamperedException> { orders.handle(id, rename(), commandId = CommandId("forged")) }
+            assertEquals(TamperReason.COMMAND_HISTORY_MISMATCH, failure.reason)
+            assertEquals(3L, version(), "nothing was written")
+        }
+
+    @Test
     fun `racing writers never raise a tamper alarm`() =
         runBlocking {
             val parties = 8
@@ -184,7 +196,7 @@ class ChainIntegrationTest : IntegrationTest() {
             val serialized = orderEventSerialization().serialize(OrderPlaced("book"))
             val stateHash = ChainLinks.stateHash(orderStateSerializer, state)
             val micros = epochMicros(timestamp.epochSeconds, timestamp.nanosecondsOfSecond)
-            val link = ChainLinks.link(Link.ZERO, type, id, 1, EventId("e-1"), serialized, micros, stateHash)
+            val link = ChainLinks.link(Link.ZERO, type, id, 1, EventId("e-1"), CommandId("c-1"), null, serialized, micros, stateHash)
             jdbc.inTransaction {
                 backend.saveMeta(type, id, expectedVersion = null, eventCount = 1)
                 OrderTable(jdbc).save(id, state)
