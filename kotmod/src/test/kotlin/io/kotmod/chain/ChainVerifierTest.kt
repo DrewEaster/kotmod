@@ -55,7 +55,8 @@ class ChainVerifierTest {
     private fun verifier(
         anchor: ChainAnchor,
         maxAnchorRereads: Int = 3,
-    ) = ChainVerifier(type, serialization, { it is Sealed }, anchor, maxAnchorRereads)
+        maxReads: Int = 10,
+    ) = ChainVerifier(type, serialization, { it is Sealed }, anchor, maxAnchorRereads, maxReads)
 
     private fun stateAfter(sequence: Long) = Link(ByteArray(32) { sequence.toByte() })
 
@@ -231,6 +232,68 @@ class ChainVerifierTest {
             assertEquals(3, anchor.calls.count { it.name == "view" })
             assertEquals(3, loads)
             assertTrue(anchor.calls.none { it.name == "confirm" })
+        }
+
+    /**
+     * A database another writer keeps extending: each load first proposes the next anchored event, after the view
+     * of that attempt was taken, then returns the chain with it. After [moves] new events, loads return the same chain.
+     */
+    private fun advancingDb(
+        anchor: FakeAnchor,
+        moves: Int,
+    ): suspend () -> Pair<List<StoredChainEvent>, Link?> {
+        var length = 0
+        return {
+            if (length < moves) {
+                length++
+                anchor.propose(type, id, head(chain(*Array(length) { Sealed(it + 1) }).last()))
+            }
+            val events = chain(*Array(length) { Sealed(it + 1) })
+            events to events.last().stateHash
+        }
+    }
+
+    @Test
+    fun `a head that keeps moving under the reader is read again, not reported`() =
+        runTest {
+            val anchor = FakeAnchor()
+
+            val verified = verifier(anchor, maxAnchorRereads = 3).verify(id, advancingDb(anchor, moves = 5))
+
+            assertEquals(Verified(head(chain(*Array(5) { Sealed(it + 1) }).last())), verified)
+            assertEquals(6, anchor.calls.count { it.name == "view" })
+            assertEquals(5L, anchor.confirmed(type, id)?.sequence)
+        }
+
+    @Test
+    fun `a head still moving at the read cap is a conflict, not tampering`() =
+        runTest {
+            val anchor = FakeAnchor()
+
+            val e = assertFailsWith<ChainHeadMovedException> { verifier(anchor, maxAnchorRereads = 3, maxReads = 10).verify(id, advancingDb(anchor, moves = 100)) }
+
+            assertEquals(10L, e.sequence)
+            assertEquals(10, anchor.calls.count { it.name == "view" })
+        }
+
+    @Test
+    fun `the same unproposed head after the head moved is still caught`() =
+        runTest {
+            val anchor = FakeAnchor()
+            val moving = advancingDb(anchor, moves = 2)
+            var loads = 0
+            val forged = chain(Sealed(1), Sealed(2), Sealed(3))
+
+            val reason =
+                tamperReason {
+                    verifier(anchor, maxAnchorRereads = 3).verify(id) {
+                        loads++
+                        if (loads <= 2) moving() else forged to forged.last().stateHash
+                    }
+                }
+
+            assertEquals(TamperReason.ANCHORED_EVENT_NOT_PROPOSED, reason)
+            assertEquals(5, loads, "two moves, then three reads of the same unproposed head")
         }
 
     @Test

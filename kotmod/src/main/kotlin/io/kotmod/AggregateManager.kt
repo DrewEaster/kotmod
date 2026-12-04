@@ -199,6 +199,7 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
      *
      * @throws ChainTamperedException if the aggregate's chain fails verification.
      * @throws OptimisticConcurrencyException if the aggregate keeps changing while it's read.
+     * @throws ChainHeadMovedException if the chain keeps gaining anchored events while it's verified.
      * @throws IllegalStateException on a manager without chaining, or inside an outer transaction.
      */
     suspend fun verifiedState(id: AggregateId): S? {

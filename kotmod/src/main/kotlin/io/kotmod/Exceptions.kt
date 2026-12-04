@@ -71,15 +71,18 @@ class ChainTamperedException(
 ) : DddException("Chain of ${aggregateType.value}/${aggregateId.value} failed verification: $reason ($detail)")
 
 /**
+ * The chain's head moved under a writer or a reader of a chained aggregate: another writer won the race.
+ * [AggregateManager.handle] retries it like an optimistic-concurrency conflict; it is never a tamper alarm.
+ *
  * Thrown by a [io.kotmod.chain.ChainAnchor]'s `propose` when the anchor already holds a confirmed head at or past
- * [sequence]: another writer won the race. [AggregateManager.handle] retries it like an optimistic-concurrency
- * conflict.
+ * [sequence], and by a chained [AggregateManager]'s verified read when the stored chain kept gaining anchored events
+ * faster than their proposals showed in the anchor; [sequence] is then the last such event's sequence.
  */
 class ChainHeadMovedException(
     val aggregateType: AggregateType,
     val aggregateId: AggregateId,
     val sequence: Long,
-) : DddException("The chain head of ${aggregateType.value}/${aggregateId.value} is already confirmed at or past $sequence")
+) : DddException("The chain head of ${aggregateType.value}/${aggregateId.value} moved on at or past $sequence")
 
 /**
  * Thrown by a chained [AggregateManager] when the state it saved reads back from the [Repository] differently,

@@ -2,6 +2,7 @@ package io.kotmod.chain
 
 import io.kotmod.AggregateId
 import io.kotmod.AggregateType
+import io.kotmod.ChainHeadMovedException
 import io.kotmod.ChainTamperedException
 import io.kotmod.DataSerializationContext
 import io.kotmod.DomainEvent
@@ -25,10 +26,15 @@ internal data class Verified(
  *
  * Each attempt reads the anchor first and the database second, so a head the anchor confirmed is always in the
  * database read after it. Local failures are reported at once. Only an anchoring event past the confirmed head with
- * no matching proposal is re-read, since its proposal may have been made after the anchor was read; after
- * [maxAnchorRereads] attempts it is reported.
+ * no matching proposal is read again, since its proposal may have been made after the anchor was read. It is
+ * reported only when [maxAnchorRereads] attempts in a row find the same unmatched head (sequence and link): while
+ * that head changes from one attempt to the next, other writers are making progress, so the count starts again.
+ * If the head is still moving after [maxReads] attempts in all, the reader gives up with [ChainHeadMovedException],
+ * a conflict that `handle` retries, never a tamper alarm.
  *
  * @param anchors whether an event's head must be held by the anchor.
+ * @param maxAnchorRereads how many attempts in a row must find the same unmatched head before it is reported.
+ * @param maxReads the most attempts in all, however the head moves; at least [maxAnchorRereads].
  */
 internal class ChainVerifier<E : DomainEvent>(
     private val type: AggregateType,
@@ -36,9 +42,11 @@ internal class ChainVerifier<E : DomainEvent>(
     private val anchors: (E) -> Boolean,
     private val anchor: ChainAnchor,
     private val maxAnchorRereads: Int = 3,
+    private val maxReads: Int = 10,
 ) {
     init {
         require(maxAnchorRereads >= 1) { "maxAnchorRereads must be at least 1, was $maxAnchorRereads" }
+        require(maxReads >= maxAnchorRereads) { "maxReads must be at least maxAnchorRereads ($maxAnchorRereads), was $maxReads" }
     }
 
     /**
@@ -46,12 +54,16 @@ internal class ChainVerifier<E : DomainEvent>(
      * state (null when there is none).
      *
      * @throws ChainTamperedException when the chain fails a check.
+     * @throws ChainHeadMovedException when the chain's head is still moving after [maxReads] attempts.
      */
     suspend fun verify(
         id: AggregateId,
         loadDb: suspend () -> Pair<List<StoredChainEvent>, Link?>,
     ): Verified {
-        repeat(maxAnchorRereads) {
+        var unmatched: ChainHead? = null
+        var sameUnmatched = 0
+        repeat(maxReads) {
+            // The anchor first, the database second: a head confirmed in this view is in the database read after it.
             val view = anchor.view(type, id)
             val (events, stateHash) = loadDb()
             val last = checkLocally(id, events, stateHash)
@@ -73,8 +85,15 @@ internal class ChainVerifier<E : DomainEvent>(
                 confirmBestEffort(id, head)
                 return Verified(last)
             }
+            // Its proposal may have come after this view. A different head than last time means another writer
+            // moved the chain on, so only the same head seen again counts toward the verdict.
+            sameUnmatched = if (head == unmatched) sameUnmatched + 1 else 1
+            unmatched = head
+            if (sameUnmatched >= maxAnchorRereads) {
+                tampered(id, TamperReason.ANCHORED_EVENT_NOT_PROPOSED, "no proposal matches anchoring event ${head.sequence} after $maxAnchorRereads reads")
+            }
         }
-        tampered(id, TamperReason.ANCHORED_EVENT_NOT_PROPOSED, "no proposal matches the last anchoring event after $maxAnchorRereads reads")
+        throw ChainHeadMovedException(type, id, unmatched!!.sequence)
     }
 
     /**
