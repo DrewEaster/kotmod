@@ -23,6 +23,7 @@ import io.kotmod.SequenceCheck
 import io.kotmod.SerializedEvent
 import io.kotmod.StoredChainEvent
 import io.kotmod.chain.Link
+import io.kotmod.chain.epochMicros
 import io.kotmod.process.ProcessEventSerialization
 import java.sql.Connection
 import java.sql.ResultSet
@@ -207,7 +208,7 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
                                             version = rs.getInt("event_version"),
                                             payload = rs.getString("event_payload"),
                                         ),
-                                    timestampMicros = rs.getObject("event_timestamp", OffsetDateTime::class.java).toEpochMicros(),
+                                    timestampMicros = rs.getObject("event_timestamp", OffsetDateTime::class.java).let { epochMicros(it.toEpochSecond(), it.nano) },
                                     link = rs.getBytes("chain_link")?.let(::Link),
                                     stateHash = rs.getBytes("state_hash")?.let(::Link),
                                 )
@@ -282,9 +283,6 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
             }
         }
     }
-
-    /** Epoch microseconds, exact: Postgres stores timestamps at microsecond precision. */
-    private fun OffsetDateTime.toEpochMicros(): Long = Math.addExact(Math.multiplyExact(toEpochSecond(), 1_000_000L), (nano / 1_000).toLong())
 
     private companion object {
         const val UNIQUE_VIOLATION = "23505"

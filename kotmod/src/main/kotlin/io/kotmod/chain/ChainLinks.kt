@@ -82,3 +82,13 @@ object ChainLinks {
         update(bytes)
     }
 }
+
+/**
+ * Epoch microseconds of the instant [epochSecond] + [nano] nanoseconds, exact (overflow throws). The one conversion
+ * used both when a chained event's link is computed and when its stored timestamp is read back, so the two always
+ * agree; Postgres stores timestamps at microsecond precision.
+ */
+internal fun epochMicros(
+    epochSecond: Long,
+    nano: Int,
+): Long = Math.addExact(Math.multiplyExact(epochSecond, 1_000_000L), (nano / 1_000).toLong())

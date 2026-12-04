@@ -6,6 +6,7 @@ import io.kotmod.chain.ChainVerifier
 import io.kotmod.chain.Chaining
 import io.kotmod.chain.Link
 import io.kotmod.chain.Verified
+import io.kotmod.chain.epochMicros
 import io.kotmod.jdbc.KotmodTransaction
 import io.kotmod.jdbc.databaseWork
 import kotlinx.coroutines.currentCoroutineContext
@@ -13,7 +14,6 @@ import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 import java.time.temporal.ChronoUnit
 import kotlin.coroutines.cancellation.CancellationException
-import kotlin.time.Instant
 import kotlin.time.toKotlinInstant
 
 private val log = LoggerFactory.getLogger(AggregateManager::class.java)
@@ -183,15 +183,7 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
                         }
                         backend.recordCommandHandled(aggregateType, id, commandId)
                     }
-                    is Outcome.Reject ->
-                        backend.recordCommandRejected(
-                            aggregateType,
-                            id,
-                            commandId,
-                            // rejection_type is VARCHAR(255) and only informational: truncate rather than fail the insert.
-                            rejectionType = outcome.rejection::class.java.name.take(MAX_REJECTION_TYPE_LENGTH),
-                            payload = Json.encodeToString(kind.rejectionSerializer, outcome.rejection),
-                        )
+                    is Outcome.Reject -> recordRejection(id, commandId, outcome.rejection)
                 }
             }
         }
@@ -290,7 +282,7 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
                 val serialized = kind.eventSerialization.serialize(pending.event)
                 val metadata = pending.metadata
                 val link =
-                    ChainLinks.link(previous, aggregateType, id, metadata.sequence, metadata.eventId, serialized, metadata.timestamp.toEpochMicros(), stateHash)
+                    ChainLinks.link(previous, aggregateType, id, metadata.sequence, metadata.eventId, serialized, metadata.timestamp.let { epochMicros(it.epochSeconds, it.nanosecondsOfSecond) }, stateHash)
                 previous = link
                 pending.copy(chained = ChainedForm(serialized, link, stateHash))
             }
@@ -389,9 +381,6 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
         rejectionType = rejection::class.java.name.take(MAX_REJECTION_TYPE_LENGTH),
         payload = Json.encodeToString(kind.rejectionSerializer, rejection),
     )
-
-    /** Epoch microseconds, exact; chained timestamps are already truncated to microseconds. */
-    private fun Instant.toEpochMicros(): Long = Math.addExact(Math.multiplyExact(epochSeconds, 1_000_000L), (nanosecondsOfSecond / 1_000).toLong())
 
     private companion object {
         const val MAX_REJECTION_TYPE_LENGTH = 255
