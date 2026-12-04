@@ -1,5 +1,7 @@
 package io.kotmod
 
+import io.kotmod.chain.Link
+
 import kotlin.time.Instant
 
 /**
@@ -19,4 +21,15 @@ data class AggregateMeta(
 data class PendingEvent<E : DomainEvent>(
     val metadata: EventMetadata,
     val event: E,
+    val chained: ChainedForm? = null,
+)
+
+/**
+ * The stored form of a chained event: the exact [serialized] bytes the [link] was computed over, the [link] itself
+ * and the [stateHash] of the aggregate after the event. A backend stores [serialized] as given, never re-serializing.
+ */
+data class ChainedForm(
+    val serialized: SerializedEvent,
+    val link: Link,
+    val stateHash: Link,
 )

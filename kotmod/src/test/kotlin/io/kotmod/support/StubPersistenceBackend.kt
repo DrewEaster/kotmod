@@ -11,6 +11,8 @@ import io.kotmod.DomainPersistenceBackend
 import io.kotmod.DomainEvent
 import io.kotmod.OptimisticConcurrencyException
 import io.kotmod.PendingEvent
+import io.kotmod.SerializedEvent
+import io.kotmod.StoredChainEvent
 import kotlin.time.toKotlinInstant
 
 class StubPersistenceBackend<E : DomainEvent> : DomainPersistenceBackend<E> {
@@ -96,6 +98,25 @@ class StubPersistenceBackend<E : DomainEvent> : DomainPersistenceBackend<E> {
         recordWrite("appendEvents")
         this.events.addAll(events)
     }
+
+    override fun loadChain(
+        type: AggregateType,
+        id: AggregateId,
+    ): List<StoredChainEvent> =
+        events
+            .filter { it.metadata.aggregateType == type && it.metadata.aggregateId == id }
+            .sortedBy { it.metadata.sequence }
+            .map {
+                val timestamp = it.metadata.timestamp
+                StoredChainEvent(
+                    sequence = it.metadata.sequence,
+                    eventId = it.metadata.eventId,
+                    serialized = it.chained?.serialized ?: SerializedEvent(it.event::class.simpleName!!, 1, it.event.toString()),
+                    timestampMicros = timestamp.epochSeconds * 1_000_000 + timestamp.nanosecondsOfSecond / 1_000,
+                    link = it.chained?.link,
+                    stateHash = it.chained?.stateHash,
+                )
+            }
 
     override fun findHandledCommand(
         type: AggregateType,

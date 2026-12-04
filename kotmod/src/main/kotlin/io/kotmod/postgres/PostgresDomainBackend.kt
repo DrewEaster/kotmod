@@ -21,6 +21,8 @@ import io.kotmod.EventMetadata
 import io.kotmod.PersistedEvent
 import io.kotmod.SequenceCheck
 import io.kotmod.SerializedEvent
+import io.kotmod.StoredChainEvent
+import io.kotmod.chain.Link
 import io.kotmod.process.ProcessEventSerialization
 import java.sql.Connection
 import java.sql.ResultSet
@@ -144,12 +146,13 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
                 .prepareStatement(
                     "INSERT INTO ddd_domain_event " +
                         "(aggregate_type, aggregate_id, aggregate_sequence, causation_id, correlation_id, event_id, " +
-                        " event_type, event_version, event_payload, event_timestamp) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " event_type, event_version, event_payload, event_timestamp, chain_link, state_hash) " +
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ).use { ps ->
                     for (pending in events) {
                         val metadata = pending.metadata
-                        val serialized = serialization.serialize(pending.event)
+                        val chained = pending.chained
+                        val serialized = chained?.serialized ?: serialization.serialize(pending.event)
                         ps.setString(1, metadata.aggregateType.value)
                         ps.setString(2, metadata.aggregateId.value)
                         ps.setLong(3, metadata.sequence)
@@ -168,12 +171,52 @@ class PostgresDomainPersistenceBackend<E : DomainEvent>(
                             10,
                             OffsetDateTime.ofInstant(metadata.timestamp.toJavaInstant(), ZoneOffset.UTC),
                         )
+                        ps.setBytes(11, chained?.link?.bytes)
+                        ps.setBytes(12, chained?.stateHash?.bytes)
                         ps.addBatch()
                     }
                     ps.executeBatch()
                 }
         }
     }
+
+    // Process envelopes never belong to a chained aggregate, so visible() isn't applied here.
+    override fun loadChain(
+        type: AggregateType,
+        id: AggregateId,
+    ): List<StoredChainEvent> =
+        jdbc.withConnection { conn ->
+            conn
+                .prepareStatement(
+                    "SELECT aggregate_sequence, event_id, event_type, event_version, event_payload, " +
+                        "(extract(epoch FROM event_timestamp) * 1000000)::bigint AS timestamp_micros, " +
+                        "chain_link, state_hash FROM ddd_domain_event " +
+                        "WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY aggregate_sequence",
+                ).use { ps ->
+                    ps.setString(1, type.value)
+                    ps.setString(2, id.value)
+                    ps.executeQuery().use { rs ->
+                        val result = mutableListOf<StoredChainEvent>()
+                        while (rs.next()) {
+                            result +=
+                                StoredChainEvent(
+                                    sequence = rs.getLong("aggregate_sequence"),
+                                    eventId = EventId(rs.getString("event_id")),
+                                    serialized =
+                                        SerializedEvent(
+                                            type = rs.getString("event_type"),
+                                            version = rs.getInt("event_version"),
+                                            payload = rs.getString("event_payload"),
+                                        ),
+                                    timestampMicros = rs.getLong("timestamp_micros"),
+                                    link = rs.getBytes("chain_link")?.let(::Link),
+                                    stateHash = rs.getBytes("state_hash")?.let(::Link),
+                                )
+                        }
+                        result
+                    }
+                }
+        }
 
     override fun findHandledCommand(
         type: AggregateType,

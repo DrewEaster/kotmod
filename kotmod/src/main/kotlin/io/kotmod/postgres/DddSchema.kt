@@ -33,7 +33,9 @@ object DddSchema {
             event_type        VARCHAR(255) NOT NULL,
             event_version     INTEGER      NOT NULL,
             event_payload     TEXT         NOT NULL,
-            event_timestamp   TIMESTAMPTZ  NOT NULL
+            event_timestamp   TIMESTAMPTZ  NOT NULL,
+            chain_link        BYTEA        CHECK (octet_length(chain_link) = 32),
+            state_hash        BYTEA        CHECK (octet_length(state_hash) = 32)
         );
         CREATE INDEX idx_ddd_domain_event_aggregate
             ON ddd_domain_event (aggregate_type, aggregate_id, global_offset);

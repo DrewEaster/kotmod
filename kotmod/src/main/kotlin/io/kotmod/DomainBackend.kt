@@ -1,5 +1,7 @@
 package io.kotmod
 
+import io.kotmod.chain.Link
+
 /**
  * Storage used by [AggregateManager] and [EventProducer] for everything except aggregate state:
  * aggregate versions, domain events and the history of handled commands. All methods are called
@@ -41,6 +43,15 @@ interface DomainPersistenceBackend<E : DomainEvent> {
 
     /** Appends [events] to the event log in order. */
     fun appendEvents(events: List<PendingEvent<E>>)
+
+    /**
+     * Returns every event of aggregate [type]/[id] in sequence order, as stored, for verifying its hash chain.
+     * Backends that don't support chaining keep the default, which throws.
+     */
+    fun loadChain(
+        type: AggregateType,
+        id: AggregateId,
+    ): List<StoredChainEvent> = throw UnsupportedOperationException("this backend doesn't support chaining")
 
     /** Returns what was recorded for [commandId] on aggregate [type]/[id], or `null` if nothing was. */
     fun findHandledCommand(
@@ -96,6 +107,20 @@ data class PersistedEvent(
     val metadata: EventMetadata,
     val serialized: SerializedEvent,
     val attributes: Map<String, String> = emptyMap(),
+)
+
+/**
+ * An event of one aggregate as stored, for verifying its hash chain: the exact [serialized] form, the event's
+ * [timestampMicros] (epoch microseconds), and the [link] and [stateHash] stored with it, `null` for an event
+ * written without chaining.
+ */
+data class StoredChainEvent(
+    val sequence: Long,
+    val eventId: EventId,
+    val serialized: SerializedEvent,
+    val timestampMicros: Long,
+    val link: Link?,
+    val stateHash: Link?,
 )
 
 /** Reads the event log in order, for consumers such as [io.kotmod.reaction.EventReactor] and [io.kotmod.contract.PublicEventContract]. */
