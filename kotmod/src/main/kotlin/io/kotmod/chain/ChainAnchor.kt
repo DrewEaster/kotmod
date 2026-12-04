@@ -1,0 +1,107 @@
+package io.kotmod.chain
+
+import io.kotmod.AggregateId
+import io.kotmod.AggregateType
+
+/** One point in an aggregate's chain: the event at [sequence] and its [link]. */
+data class ChainHead(
+    val sequence: Long,
+    val link: Link,
+)
+
+/**
+ * What a [ChainAnchor] holds for one aggregate.
+ *
+ * @property confirmed the latest head the anchor has confirmed, or null if none.
+ * @property pending heads proposed past [confirmed] but not yet confirmed. Several can share a sequence: a writer
+ *   that lost a race leaves its proposal behind.
+ */
+data class AnchorView(
+    val confirmed: ChainHead?,
+    val pending: List<ChainHead>,
+)
+
+/**
+ * A record of chain heads kept outside the database, so that a chain rewritten consistently inside the database
+ * is still caught. A writer proposes the head of an anchoring event before it commits, and confirms it after;
+ * a reader confirms a pending proposal it finds in the database.
+ *
+ * kotmod calls these functions outside any database transaction. An implementation that blocks moves its own
+ * work off the caller's thread (for example with `withContext(Dispatchers.IO)`).
+ */
+interface ChainAnchor {
+    /** Returns the confirmed head and the pending proposals for [type]/[id]. */
+    suspend fun view(
+        type: AggregateType,
+        id: AggregateId,
+    ): AnchorView
+
+    /**
+     * Records [head] as pending for [type]/[id]; it never replaces another pending proposal.
+     *
+     * Implementations throw [io.kotmod.ChainHeadMovedException] when the anchor already holds a confirmed head at
+     * or past `head.sequence`.
+     */
+    suspend fun propose(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    )
+
+    /** Makes [head] the confirmed head of [type]/[id] and drops every pending proposal at or before its sequence. */
+    suspend fun confirm(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    )
+}
+
+/**
+ * No anchor: chains are checked only against themselves. A chain rewritten consistently inside the database is
+ * not caught. [view] holds nothing; [propose] and [confirm] do nothing.
+ */
+object NoAnchor : ChainAnchor {
+    override suspend fun view(
+        type: AggregateType,
+        id: AggregateId,
+    ): AnchorView = AnchorView(null, emptyList())
+
+    override suspend fun propose(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) = Unit
+
+    override suspend fun confirm(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) = Unit
+}
+
+/** Why a chain failed verification. See [io.kotmod.ChainTamperedException]. */
+enum class TamperReason {
+    /** A stored event has no link or no state hash. */
+    UNCHAINED_EVENT,
+
+    /** A stored link differs from the one recomputed from the stored event. */
+    LINK_MISMATCH,
+
+    /** The stored sequences are not 1, 2, … with no gap. */
+    SEQUENCE_GAP,
+
+    /** The stored state's hash differs from the state hash of the last event. */
+    STATE_MISMATCH,
+
+    /** State is stored for an aggregate with no events. */
+    STATE_WITHOUT_EVENTS,
+
+    /** The anchor's confirmed head is past the last stored event. */
+    ANCHOR_AHEAD,
+
+    /** The stored link at the anchor's confirmed sequence differs from the confirmed link. */
+    ANCHOR_LINK_MISMATCH,
+
+    /** The last anchoring event is past the confirmed head, and the anchor holds no matching proposal for it. */
+    ANCHORED_EVENT_NOT_PROPOSED,
+}

@@ -91,7 +91,8 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
     private fun DddException.isConflict(): Boolean =
         this is OptimisticConcurrencyException ||
             this is AggregateAlreadyExistsException ||
-            this is CommandAlreadyRecordedException
+            this is CommandAlreadyRecordedException ||
+            this is ChainHeadMovedException
 
     private suspend fun handleOnce(
         id: AggregateId,

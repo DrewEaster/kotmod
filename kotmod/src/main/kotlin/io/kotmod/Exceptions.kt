@@ -58,3 +58,25 @@ class RejectionDeserializationException(
             "can't be read; keep renamed rejection classes readable with @SerialName",
         cause,
     )
+
+/**
+ * Thrown when an aggregate's stored hash chain fails verification: an event, the state or the chain's head was
+ * changed, removed or wound back outside kotmod. Never retried. [reason] says which check failed.
+ */
+class ChainTamperedException(
+    val aggregateType: AggregateType,
+    val aggregateId: AggregateId,
+    val reason: io.kotmod.chain.TamperReason,
+    detail: String,
+) : DddException("Chain of ${aggregateType.value}/${aggregateId.value} failed verification: $reason ($detail)")
+
+/**
+ * Thrown by a [io.kotmod.chain.ChainAnchor]'s `propose` when the anchor already holds a confirmed head at or past
+ * [sequence]: another writer won the race. [AggregateManager.handle] retries it like an optimistic-concurrency
+ * conflict.
+ */
+class ChainHeadMovedException(
+    val aggregateType: AggregateType,
+    val aggregateId: AggregateId,
+    val sequence: Long,
+) : DddException("The chain head of ${aggregateType.value}/${aggregateId.value} is already confirmed at or past $sequence")

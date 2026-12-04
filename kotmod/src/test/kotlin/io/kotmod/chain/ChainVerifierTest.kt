@@ -1,0 +1,331 @@
+package io.kotmod.chain
+
+import io.kotmod.AggregateId
+import io.kotmod.AggregateType
+import io.kotmod.ChainHeadMovedException
+import io.kotmod.ChainTamperedException
+import io.kotmod.DataSerializationContext
+import io.kotmod.DomainEvent
+import io.kotmod.EventId
+import io.kotmod.SerializedEvent
+import io.kotmod.StoredChainEvent
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class ChainVerifierTest {
+    private val type = AggregateType("Counter")
+    private val id = AggregateId("c-1")
+
+    private sealed interface CounterEvent : DomainEvent
+
+    private data class Ticked(
+        val n: Int,
+    ) : CounterEvent
+
+    private data class Sealed(
+        val n: Int,
+    ) : CounterEvent
+
+    private class Serialization : DataSerializationContext<CounterEvent> {
+        var deserialized = 0
+
+        override fun serialize(event: CounterEvent): SerializedEvent =
+            when (event) {
+                is Ticked -> SerializedEvent("Ticked", 1, event.n.toString())
+                is Sealed -> SerializedEvent("Sealed", 1, event.n.toString())
+            }
+
+        override fun deserialize(serialized: SerializedEvent): CounterEvent {
+            deserialized++
+            return when (serialized.type) {
+                "Ticked" -> Ticked(serialized.payload.toInt())
+                "Sealed" -> Sealed(serialized.payload.toInt())
+                else -> error("unknown ${serialized.type}")
+            }
+        }
+    }
+
+    private val serialization = Serialization()
+
+    private fun verifier(
+        anchor: ChainAnchor,
+        maxAnchorRereads: Int = 3,
+    ) = ChainVerifier(type, serialization, { it is Sealed }, anchor, maxAnchorRereads)
+
+    private fun stateAfter(sequence: Long) = Link(ByteArray(32) { sequence.toByte() })
+
+    /** Re-links [events] from [Link.ZERO], as a careful forger would after editing them. */
+    private fun relink(events: List<StoredChainEvent>): List<StoredChainEvent> {
+        var previous = Link.ZERO
+        return events.map { e ->
+            val link = ChainLinks.link(previous, type, id, e.sequence, e.eventId, e.serialized, e.timestampMicros, e.stateHash!!)
+            previous = link
+            e.copy(link = link)
+        }
+    }
+
+    /** A valid chain of [events], numbered from 1. */
+    private fun chain(vararg events: CounterEvent): List<StoredChainEvent> =
+        relink(
+            events.mapIndexed { i, e ->
+                val sequence = i + 1L
+                StoredChainEvent(sequence, EventId("e-$sequence"), serialization.serialize(e), 1_000_000L * sequence, null, stateAfter(sequence))
+            },
+        )
+
+    private fun db(events: List<StoredChainEvent>): suspend () -> Pair<List<StoredChainEvent>, Link?> =
+        { events to events.lastOrNull()?.stateHash }
+
+    private fun head(event: StoredChainEvent) = ChainHead(event.sequence, event.link!!)
+
+    private suspend fun tamperReason(block: suspend () -> Unit): TamperReason {
+        val e = assertFailsWith<ChainTamperedException> { block() }
+        assertEquals(type, e.aggregateType)
+        assertEquals(id, e.aggregateId)
+        return e.reason
+    }
+
+    @Test
+    fun `an intact chain with no anchor verifies`() =
+        runTest {
+            val events = chain(Ticked(1), Sealed(2), Ticked(3))
+
+            val verified = verifier(NoAnchor).verify(id, db(events))
+
+            assertEquals(Verified(head(events[2])), verified)
+            assertEquals(0, serialization.deserialized, "no anchor, so no event is read to decide what anchors")
+        }
+
+    @Test
+    fun `an aggregate with no events verifies with no head`() =
+        runTest {
+            assertNull(verifier(FakeAnchor()).verify(id) { emptyList<StoredChainEvent>() to null }.last)
+        }
+
+    @Test
+    fun `state without events is refused`() =
+        runTest {
+            val reason = tamperReason { verifier(NoAnchor).verify(id) { emptyList<StoredChainEvent>() to stateAfter(1) } }
+
+            assertEquals(TamperReason.STATE_WITHOUT_EVENTS, reason)
+        }
+
+    @Test
+    fun `an edited payload is a link mismatch`() =
+        runTest {
+            val events = chain(Ticked(1), Ticked(2), Ticked(3)).toMutableList()
+            events[1] = events[1].copy(serialized = events[1].serialized.copy(payload = "20"))
+            val anchor = FakeAnchor()
+
+            val reason = tamperReason { verifier(anchor).verify(id, db(events)) }
+
+            assertEquals(TamperReason.LINK_MISMATCH, reason)
+            assertEquals(1, anchor.calls.size, "a local failure is reported at once, never re-read")
+        }
+
+    @Test
+    fun `an edited timestamp is a link mismatch`() =
+        runTest {
+            val events = chain(Ticked(1), Ticked(2)).toMutableList()
+            events[0] = events[0].copy(timestampMicros = events[0].timestampMicros + 1)
+
+            assertEquals(TamperReason.LINK_MISMATCH, tamperReason { verifier(NoAnchor).verify(id, db(events)) })
+        }
+
+    @Test
+    fun `a deleted middle event is a sequence gap`() =
+        runTest {
+            val events = chain(Ticked(1), Ticked(2), Ticked(3))
+
+            val reason = tamperReason { verifier(NoAnchor).verify(id, db(events - events[1])) }
+
+            assertEquals(TamperReason.SEQUENCE_GAP, reason)
+        }
+
+    @Test
+    fun `a deleted first event is a sequence gap`() =
+        runTest {
+            val events = relink(chain(Ticked(1), Ticked(2)).drop(1))
+
+            assertEquals(TamperReason.SEQUENCE_GAP, tamperReason { verifier(NoAnchor).verify(id, db(events)) })
+        }
+
+    @Test
+    fun `an event without a link is refused`() =
+        runTest {
+            val events = chain(Ticked(1), Ticked(2)).toMutableList()
+            events[1] = events[1].copy(link = null)
+
+            assertEquals(TamperReason.UNCHAINED_EVENT, tamperReason { verifier(NoAnchor).verify(id, db(events)) })
+        }
+
+    @Test
+    fun `an event without a state hash is refused`() =
+        runTest {
+            val events = chain(Ticked(1), Ticked(2)).toMutableList()
+            events[0] = events[0].copy(stateHash = null)
+
+            assertEquals(TamperReason.UNCHAINED_EVENT, tamperReason { verifier(NoAnchor).verify(id) { events to stateAfter(2) } })
+        }
+
+    @Test
+    fun `edited state is a state mismatch`() =
+        runTest {
+            val events = chain(Ticked(1), Ticked(2))
+
+            val reason = tamperReason { verifier(NoAnchor).verify(id) { events to stateAfter(9) } }
+
+            assertEquals(TamperReason.STATE_MISMATCH, reason)
+        }
+
+    @Test
+    fun `a chain rewritten consistently is caught only by the anchor`() =
+        runTest {
+            val original = chain(Sealed(1), Sealed(2), Ticked(3))
+            val rewritten = original.toMutableList()
+            rewritten[1] = rewritten[1].copy(serialized = SerializedEvent("Sealed", 1, "200"))
+            val forged = relink(rewritten)
+            val anchor = FakeAnchor()
+            anchor.setConfirmed(type, id, head(original[1]))
+
+            verifier(NoAnchor).verify(id, db(forged))
+            val reason = tamperReason { verifier(anchor).verify(id, db(forged)) }
+
+            assertEquals(TamperReason.ANCHOR_LINK_MISMATCH, reason)
+        }
+
+    @Test
+    fun `a chain wound back past the anchor is caught`() =
+        runTest {
+            val events = chain(Sealed(1), Sealed(2), Sealed(3))
+            val anchor = FakeAnchor()
+            anchor.setConfirmed(type, id, head(events[2]))
+
+            val reason = tamperReason { verifier(anchor).verify(id, db(events.take(2))) }
+
+            assertEquals(TamperReason.ANCHOR_AHEAD, reason)
+        }
+
+    @Test
+    fun `an anchored event that was never proposed is caught`() =
+        runTest {
+            val events = chain(Sealed(1), Ticked(2), Sealed(3))
+            val anchor = FakeAnchor()
+            anchor.setConfirmed(type, id, head(events[0]))
+            var loads = 0
+
+            val reason =
+                tamperReason {
+                    verifier(anchor).verify(id) {
+                        loads++
+                        events to events.last().stateHash
+                    }
+                }
+
+            assertEquals(TamperReason.ANCHORED_EVENT_NOT_PROPOSED, reason)
+            assertEquals(3, anchor.calls.count { it.name == "view" })
+            assertEquals(3, loads)
+            assertTrue(anchor.calls.none { it.name == "confirm" })
+        }
+
+    @Test
+    fun `a proposal for the same sequence with another link does not count`() =
+        runTest {
+            val events = chain(Sealed(1), Sealed(2))
+            val anchor = FakeAnchor()
+            anchor.propose(type, id, ChainHead(2, Link(ByteArray(32) { 5 })))
+
+            val reason = tamperReason { verifier(anchor).verify(id, db(events)) }
+
+            assertEquals(TamperReason.ANCHORED_EVENT_NOT_PROPOSED, reason)
+        }
+
+    @Test
+    fun `a pending proposal matching the database is confirmed`() =
+        runTest {
+            val events = chain(Sealed(1), Ticked(2), Sealed(3), Ticked(4))
+            val anchor = FakeAnchor()
+            anchor.propose(type, id, head(events[0]))
+            anchor.propose(type, id, head(events[2]))
+
+            val verified = verifier(anchor).verify(id, db(events))
+
+            assertEquals(Verified(head(events[3])), verified)
+            assertEquals(head(events[2]), anchor.confirmed(type, id))
+            assertEquals(emptyList(), anchor.pending(type, id))
+        }
+
+    @Test
+    fun `unanchored events after the confirmed head need no anchor`() =
+        runTest {
+            val events = chain(Ticked(1), Sealed(2), Ticked(3), Ticked(4))
+            val anchor = FakeAnchor()
+            anchor.setConfirmed(type, id, head(events[1]))
+
+            val verified = verifier(anchor).verify(id, db(events))
+
+            assertEquals(Verified(head(events[3])), verified)
+            assertEquals(listOf("view"), anchor.calls.map { it.name })
+            assertEquals(2, serialization.deserialized, "only the events after the confirmed head are read")
+        }
+
+    @Test
+    fun `a chain with no anchored events needs no anchor`() =
+        runTest {
+            val events = chain(Ticked(1), Ticked(2))
+            val anchor = FakeAnchor()
+
+            assertEquals(Verified(head(events[1])), verifier(anchor).verify(id, db(events)))
+            assertEquals(listOf("view"), anchor.calls.map { it.name })
+        }
+
+    @Test
+    fun `a link proposed after the anchor was read is retried, not reported`() =
+        runTest {
+            val events = chain(Sealed(1), Sealed(2))
+            val anchor = FakeAnchor()
+            anchor.propose(type, id, head(events[1]))
+            anchor.hideFromNextViews(head(events[1]), times = 1)
+
+            val verified = verifier(anchor).verify(id, db(events))
+
+            assertEquals(Verified(head(events[1])), verified)
+            assertEquals(listOf("propose", "view", "view", "confirm"), anchor.calls.map { it.name })
+            assertEquals(head(events[1]), anchor.confirmed(type, id))
+        }
+
+    @Test
+    fun `the anchor is read before the database on every attempt`() =
+        runTest {
+            val events = chain(Sealed(1))
+            val order = mutableListOf<String>()
+            val anchor = FakeAnchor()
+            anchor.onCall = { order += it }
+
+            tamperReason {
+                verifier(anchor, maxAnchorRereads = 2).verify(id) {
+                    order += "db"
+                    events to events.last().stateHash
+                }
+            }
+
+            assertEquals(listOf("view", "db", "view", "db"), order)
+        }
+
+    @Test
+    fun `the fake anchor refuses a proposal at or before its confirmed head`() =
+        runTest {
+            val anchor = FakeAnchor()
+            anchor.confirm(type, id, ChainHead(3, Link(ByteArray(32) { 3 })))
+
+            val e = assertFailsWith<ChainHeadMovedException> { anchor.propose(type, id, ChainHead(3, Link(ByteArray(32) { 4 }))) }
+
+            assertEquals(3, e.sequence)
+            anchor.propose(type, id, ChainHead(4, Link(ByteArray(32) { 4 })))
+            assertEquals(listOf(ChainHead(4, Link(ByteArray(32) { 4 }))), anchor.pending(type, id))
+        }
+}

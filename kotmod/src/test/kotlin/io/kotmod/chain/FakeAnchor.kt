@@ -1,0 +1,118 @@
+package io.kotmod.chain
+
+import io.kotmod.AggregateId
+import io.kotmod.AggregateType
+import io.kotmod.ChainHeadMovedException
+
+/**
+ * An in-memory [ChainAnchor] that follows an anchor's rules: [propose] only past the confirmed head (else
+ * [ChainHeadMovedException]); several proposals for one sequence can be pending at once; [confirm] sets the
+ * confirmed head and drops every pending proposal at or before it.
+ *
+ * It records every call in [calls], runs [onCall] at the start of every call, can be told to fail [propose] or
+ * [confirm], and can hide a pending proposal from the next few [view] results.
+ */
+class FakeAnchor : ChainAnchor {
+    /** One call made to the anchor; [head] is null for `view`. */
+    data class Call(
+        val name: String,
+        val type: AggregateType,
+        val id: AggregateId,
+        val head: ChainHead?,
+    )
+
+    private data class Key(
+        val type: AggregateType,
+        val id: AggregateId,
+    )
+
+    private val confirmedHeads = mutableMapOf<Key, ChainHead>()
+    private val pendingHeads = mutableMapOf<Key, MutableList<ChainHead>>()
+    private val hidden = mutableMapOf<ChainHead, Int>()
+    private val recorded = mutableListOf<Call>()
+
+    /** Run at the start of every call, before anything else; receives the call's name. */
+    var onCall: suspend (name: String) -> Unit = {}
+
+    /** When set, [propose] throws it instead of recording the proposal. */
+    var failPropose: Throwable? = null
+
+    /** When set, [confirm] throws it instead of confirming. */
+    var failConfirm: Throwable? = null
+
+    /** Every call made so far, in order. */
+    val calls: List<Call> get() = synchronized(this) { recorded.toList() }
+
+    /** The confirmed head of [type]/[id], if any. */
+    fun confirmed(
+        type: AggregateType,
+        id: AggregateId,
+    ): ChainHead? = synchronized(this) { confirmedHeads[Key(type, id)] }
+
+    /** The pending proposals of [type]/[id], in the order they were made. */
+    fun pending(
+        type: AggregateType,
+        id: AggregateId,
+    ): List<ChainHead> = synchronized(this) { pendingHeads[Key(type, id)].orEmpty().toList() }
+
+    /** Sets the confirmed head directly, without the rules (to set up a test). */
+    fun setConfirmed(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead?,
+    ) = synchronized(this) {
+        if (head == null) confirmedHeads.remove(Key(type, id)) else confirmedHeads[Key(type, id)] = head
+    }
+
+    /** Leaves [head] out of the pending list of the next [times] [view] results, as if it were proposed just after. */
+    fun hideFromNextViews(
+        head: ChainHead,
+        times: Int,
+    ) = synchronized(this) { hidden[head] = times }
+
+    override suspend fun view(
+        type: AggregateType,
+        id: AggregateId,
+    ): AnchorView {
+        onCall("view")
+        return synchronized(this) {
+            recorded += Call("view", type, id, null)
+            val pending =
+                pendingHeads[Key(type, id)].orEmpty().filter { head ->
+                    val left = hidden[head] ?: 0
+                    if (left > 0) hidden[head] = left - 1
+                    left == 0
+                }
+            AnchorView(confirmedHeads[Key(type, id)], pending)
+        }
+    }
+
+    override suspend fun propose(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) {
+        onCall("propose")
+        synchronized(this) {
+            recorded += Call("propose", type, id, head)
+            failPropose?.let { throw it }
+            val confirmed = confirmedHeads[Key(type, id)]
+            if (confirmed != null && head.sequence <= confirmed.sequence) throw ChainHeadMovedException(type, id, head.sequence)
+            pendingHeads.getOrPut(Key(type, id)) { mutableListOf() } += head
+        }
+    }
+
+    override suspend fun confirm(
+        type: AggregateType,
+        id: AggregateId,
+        head: ChainHead,
+    ) {
+        onCall("confirm")
+        synchronized(this) {
+            recorded += Call("confirm", type, id, head)
+            failConfirm?.let { throw it }
+            confirmedHeads[Key(type, id)] = head
+            pendingHeads[Key(type, id)]?.removeAll { it.sequence <= head.sequence }
+        }
+    }
+}
