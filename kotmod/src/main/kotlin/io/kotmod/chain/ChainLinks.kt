@@ -6,6 +6,10 @@ import io.kotmod.EventId
 import io.kotmod.SerializedEvent
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.HexFormat
@@ -93,11 +97,27 @@ object ChainLinks {
         return Link(digest.digest())
     }
 
-    /** The fingerprint of [state]: SHA-256 of its JSON under kotlinx's default [Json]. */
+    /**
+     * The fingerprint of [state]: SHA-256 of its canonical JSON, in UTF-8. The state is encoded to a JSON element
+     * with kotlinx's default [Json], then written with every object's keys sorted (at every level, by UTF-16 code
+     * unit, as [String.compareTo] orders them), arrays in order, primitives exactly as kotlinx writes them, and no
+     * whitespace. The order of the state class's properties therefore doesn't matter.
+     */
     fun <S> stateHash(
         serializer: KSerializer<S>,
         state: S,
-    ): Link = Link(MessageDigest.getInstance("SHA-256").digest(Json.encodeToString(serializer, state).toByteArray(Charsets.UTF_8)))
+    ): Link {
+        val canonical = Json.encodeToString(JsonElement.serializer(), sortKeys(Json.encodeToJsonElement(serializer, state)))
+        return Link(MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8)))
+    }
+
+    /** [element] with every object's keys in [String.compareTo] order, at every level. */
+    private fun sortKeys(element: JsonElement): JsonElement =
+        when (element) {
+            is JsonObject -> JsonObject(element.entries.associateTo(sortedMapOf()) { (key, value) -> key to sortKeys(value) })
+            is JsonArray -> JsonArray(element.map(::sortKeys))
+            is JsonPrimitive -> element
+        }
 
     private fun MessageDigest.lengthPrefixed(s: String) {
         val bytes = s.toByteArray(Charsets.UTF_8)

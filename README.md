@@ -866,6 +866,20 @@ An implementation has to follow these rules:
 - Chained events' timestamps are stored truncated to microseconds, which is what Postgres keeps, so the stored
   value is the one the link was computed over.
 
+**Changing the state class.** Every event's link commits to the fingerprint of the state after it, and the
+fingerprint is the SHA-256 of the state's canonical JSON: kotlinx's default `Json`, with object keys sorted at
+every level and no whitespace. Each load compares the stored state's fingerprint with the last event's, so a change
+to the state class that changes the JSON of a state already stored fails that aggregate's next load with
+`ChainTamperedException`, reason `STATE_MISMATCH`.
+
+- Safe: adding a property with a default (a default isn't encoded), and reordering properties (keys are sorted).
+- Changes the fingerprint of existing aggregates: renaming or removing a property, renaming a subtype or changing
+  its `@SerialName`, changing a property's default (a state that holds the old default now encodes it), and
+  changing how a value serializes (a custom serializer, an enum constant's `@SerialName`, a whole number that
+  becomes a decimal).
+
+Migrating a chained aggregate's state to a new shape is not supported in 0.5.0.
+
 **Cost and races.** A chained load reads the aggregate's events as well as its state and rehashes them, so it costs
 an extra query and a rehash that grows with the aggregate's history. A chained read takes a consistent snapshot
 (the aggregate's version is read before and after its events and state). An anchored command makes two anchor

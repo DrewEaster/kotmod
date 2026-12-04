@@ -91,12 +91,29 @@ class ChainLinksTest {
         assertNotEquals(base(id = "ab", eventId = "c"), base(id = "a", eventId = "bc"))
     }
 
+    @Serializable
+    private data class Inner(
+        val zeta: Int,
+        val alpha: String,
+    )
+
+    @Serializable
+    private data class Outer(
+        val name: String,
+        val inner: Inner,
+        val counts: List<Int>,
+        val missing: String?,
+        val Upper: Boolean,
+    )
+
     @Test
-    fun `the state hash is SHA-256 of the state's JSON`() {
-        val state = Counter(3, "café")
-        val json = Json.encodeToString(Counter.serializer(), state)
-        assertEquals(Link(sha256(json.toByteArray(Charsets.UTF_8))), ChainLinks.stateHash(Counter.serializer(), state))
-        assertNotEquals(ChainLinks.stateHash(Counter.serializer(), state), ChainLinks.stateHash(Counter.serializer(), Counter(4, "x")))
+    fun `the state hash is SHA-256 of the state's canonical JSON`() {
+        val state = Outer("café \"q\"", Inner(1, "x"), listOf(3, 1, 2), null, true)
+        // Keys sorted at every level by UTF-16 code unit ("Upper" before lowercase), arrays in order, no whitespace.
+        val canonical = """{"Upper":true,"counts":[3,1,2],"inner":{"alpha":"x","zeta":1},"missing":null,"name":"café \"q\""}"""
+
+        assertEquals(Link(sha256(canonical.toByteArray(Charsets.UTF_8))), ChainLinks.stateHash(Outer.serializer(), state))
+        assertNotEquals(ChainLinks.stateHash(Counter.serializer(), Counter(3, "a")), ChainLinks.stateHash(Counter.serializer(), Counter(4, "a")))
         assertEquals(Link(sha256("\"a\"".toByteArray())), ChainLinks.stateHash(String.serializer(), "a"))
     }
 
