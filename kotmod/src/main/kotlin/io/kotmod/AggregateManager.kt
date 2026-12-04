@@ -10,7 +10,9 @@ import io.kotmod.chain.Verified
 import io.kotmod.chain.epochMicros
 import io.kotmod.jdbc.KotmodTransaction
 import io.kotmod.jdbc.databaseWork
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 import java.time.temporal.ChronoUnit
@@ -47,8 +49,8 @@ private val log = LoggerFactory.getLogger(AggregateManager::class.java)
  * - **Write** links each new event to the one before and to the new state's fingerprint. Before the transaction, the
  *   head of the last new event that [Chaining.anchors] is proposed to the anchor; inside it, the saved state must
  *   read back with the same fingerprint ([StateDoesNotRoundTripException]); after it, the head is confirmed. If the
- *   transaction fails before its commit is issued, the head is withdrawn instead (as it is when the propose fails); if the commit itself fails, the
- *   head stays pending, since the write may have committed.
+ *   propose fails, or the transaction fails before its commit is issued, the head is withdrawn instead; if the commit
+ *   itself fails, the head stays pending, since the write may have committed.
  *
  * A chained manager never runs inside an outer transaction, so the anchor is never called with a transaction open.
  * [verifiedState] reads a chained aggregate's state, verified, for reads that decide something.
@@ -412,7 +414,8 @@ class AggregateManager<S : AggregateState<S, C, E, R>, C : Any, E : DomainEvent,
         head: ChainHead,
     ) {
         try {
-            chaining.anchor.withdraw(aggregateType, id, head)
+            // Runs even when the caller was cancelled (a timeout during propose, say); the anchor bounds it in time.
+            withContext(NonCancellable) { chaining.anchor.withdraw(aggregateType, id, head) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

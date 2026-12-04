@@ -43,7 +43,7 @@ If the head keeps moving (other writers keep committing), the reader starts its 
 | # | What fails | What's left behind | Outcome |
 |---|---|---|---|
 | W1 | Propose fails (signer down or unreachable) | Nothing | The command fails; nothing written. Holds and dispenses need the signer (the design accepts this). |
-| W2 | Propose is stored, but its answer is lost (or it throws for any other reason) | Nothing: the proposal is withdrawn | The command fails; nothing written. No transaction was started, so nothing can have committed, and kotmod withdraws the head (a no-op if it was never stored). If the withdraw fails too, a stale proposal is left: readers ignore it (they look only for proposals that match the database), the next confirm at or past `n` drops it, and until then build 5's sweep flags it as unexplained (see G1). See G2. |
+| W2 | Propose is stored, but its answer is lost (or it throws for any other reason) | Nothing: the proposal is withdrawn | The command fails; nothing written. No transaction was started, so nothing can have committed, and kotmod withdraws the head (a no-op if it was never stored). If the withdraw fails too, or the propose timed out on kotmod's side but reached the anchor only after the withdraw, a stale proposal is left. It's harmless: readers ignore it (they look only for proposals that match the database), the next confirm at or past `n` drops it, and until then build 5's sweep flags it as unexplained (see G1). See G2. |
 | W3 | Propose OK, then the commit loses the version check (another writer took `n`) | Nothing: the proposal is withdrawn | An ordinary conflict: `handle` re-reads and retries. If the withdraw fails, a stale proposal is left, as W2. |
 | W4 | Propose OK, then the transaction fails before its commit (database error, projection failure, round-trip check) | Nothing: the proposal is withdrawn | The command fails; nothing written. If the withdraw fails, a stale proposal is left, as W2. |
 | W4a | Propose OK, then the commit itself fails, or the process dies before the commit finishes | A pending proposal at `n`, and either event `n` (it committed) or nothing | The outcome is unknown, so kotmod leaves the proposal pending. If it committed, this is W5 and the next read confirms it. If not, it's a stale proposal, as W2, and build 5's sweep alerts on it (see G1). Withdrawing here would be wrong: if the write did commit, the next reader would raise a false `ANCHORED_EVENT_NOT_PROPOSED`. |
@@ -76,8 +76,8 @@ If the head keeps moving (other writers keep committing), the reader starts its 
 
 | # | Interleaving | Outcome |
 |---|---|---|
-| X1 | Two writers read `n-1`, both propose `n` (different links) | Both are pending, and neither replaces the other (A2). One commits; the other loses the version check and retries from `n`. The winner's confirm drops the loser's proposal. |
-| X2 | A slow writer proposes `n` after the winner has already **confirmed** `n` | The anchor refuses it. kotmod's contract: throw `ChainHeadMovedException`, a conflict that `handle` retries. (Build 5's signer answers `Stale` instead; see G4.) |
+| X1 | Two writers read `n-1`, both propose `n` (different links) | Both are pending, and neither replaces the other (A2). One commits; the other loses the version check, withdraws its proposal (W3) and retries from `n`. The winner's confirm drops anything left at or before `n`. |
+| X2 | A slow writer proposes `n` after the winner has already **confirmed** `n` | The anchor refuses it. kotmod's contract: throw `ChainHeadMovedException`, a conflict that `handle` retries. kotmod also withdraws the refused head, which is a no-op since it was never stored. (Build 5's signer answers `Stale` instead; see G4.) |
 | X3 | Writer A's confirm of `n` and writer B's propose of `n+1` cross | They are independent. B's proposal is past A's head, so it's pending. Either confirm can land first; A3 keeps the head moving forward only. |
 | X4 | Many writers at once on one aggregate | Each conflict round, at least one writer commits. With the default 5 retries, up to 6 simultaneous writers are certain to finish. A 7th may get `OptimisticConcurrencyException` with nothing written. That's 0.4's existing behaviour; raise `maxConflictRetries` for more. |
 | X5 | A healing reader and the original writer both confirm `n` | Idempotent (A3): the same result either way. |
@@ -121,7 +121,7 @@ That shrinks the window from "until someone next looks" to about a minute.
 *Decided (founder, 4 Dec 2026):*
 - kotmod's `ChainAnchor` gains `withdraw`. A writer withdraws its proposal whenever its write definitely did not commit (W2, W3, W4), and the anchor keeps a record of withdrawn proposals.
 - Build 5's sweep alerts on an unexplained proposal: pending, never confirmed, never withdrawn, and with no event in the database. A deletion during W5's window then raises an alert.
-- What's left: a crash between propose and the end of the commit (W4a), or a withdraw that failed, also leaves an unexplained proposal. Those are alerted for a person to look at, not silently ignored. They should be rare.
+- What's left: a crash between propose and the end of the commit (W4a), a withdraw that failed, or a propose that reached the anchor after its withdraw (W2), also leaves an unexplained proposal. Those are alerted for a person to look at, not silently ignored. They should be rare.
 
 **G2. A prescription can get permanently stuck.** Build 5's signer keeps at most 8 pending proposals per sequence and never deletes them. Only a confirm at or past `n` clears them, and that needs a commit at `n`. Suppose 8 commands in a row propose `n` and then fail to commit (W2 or W4), for example:
 - a projection insert refusing a reused hold id (build 5's decision 3 relies on that);
@@ -129,7 +129,7 @@ That shrinks the window from "until someone next looks" to about a minute.
 
 After that, every future propose at `n` is refused (`TOO_MANY_PENDING`), so nothing can ever commit at `n`. The prescription can take no more holds or dispenses until the team corrects the stream.
 
-*Decided (founder, 4 Dec 2026):* drop the per-sequence limit. Each pending row then costs only storage, and only a failed command creates one. The signer can alert when a sequence gathers more than 8. Expiring old proposals instead would bring back a race: a write that stalled past the expiry would commit with no proposal, and readers would raise a false alarm.
+*Decided (founder, 4 Dec 2026):* drop the per-sequence limit. Each pending row then costs only storage, and since failed writes now withdraw theirs (G1), one is left behind only by an unknown commit (W4a), a withdraw that failed, or a propose that reached the anchor after its withdraw (W2). The signer can alert when a sequence gathers more than 8. Expiring old proposals instead would bring back a race: a write that stalled past the expiry would commit with no proposal, and readers would raise a false alarm.
 
 **G3. Build 5's unanchored state changes will be refused.** kotmod 0.5.0 refuses any command that changes the state's fingerprint without raising an anchored event (the fix for the critical finding). Build 5's decision 7 leaves these unanchored:
 - `PrescriptionCreated`;

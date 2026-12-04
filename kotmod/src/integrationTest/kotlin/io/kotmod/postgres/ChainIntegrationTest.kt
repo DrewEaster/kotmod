@@ -187,12 +187,15 @@ class ChainIntegrationTest : IntegrationTest() {
             val last = stored.last()
             assertEquals(ChainHead(last.sequence, last.link!!), anchor.confirmed(type, id))
             // Every proposal the anchor accepted and that didn't commit was withdrawn by the writer that lost (it may
-            // already have been dropped by the winner's confirm, which makes the withdraw a no-op).
+            // already have been dropped by the winner's confirm, which makes the withdraw a no-op). The other withdraws
+            // are of proposals the anchor refused, and no committed head was ever withdrawn.
             val committed = stored.map { ChainHead(it.sequence, it.link!!) }
-            val lost = anchor.proposed(type, id) - committed.toSet()
+            val proposed = anchor.proposed(type, id)
+            val lost = proposed - committed.toSet()
             val withdrawCalls = anchor.calls.filter { it.name == "withdraw" }.map { it.head }
-            assertEquals(lost.size, withdrawCalls.size)
-            assertEquals(lost.toSet(), withdrawCalls.toSet())
+            assertTrue(withdrawCalls.none { it in committed }, "a committed head was withdrawn")
+            assertTrue(withdrawCalls.containsAll(lost), "a lost proposal was not withdrawn")
+            assertTrue((withdrawCalls - lost.toSet()).none { it in proposed }, "every other withdraw is of a refused proposal")
             assertEquals(emptyList(), anchor.pending(type, id))
         }
 

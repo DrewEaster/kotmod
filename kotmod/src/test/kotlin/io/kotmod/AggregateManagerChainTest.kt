@@ -27,8 +27,15 @@ import io.kotmod.support.StubRepository
 import io.kotmod.support.orderStateSerializer
 import io.kotmod.support.ship
 import io.kotmod.support.testOrderKind
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -243,6 +250,33 @@ class AggregateManagerChainTest {
             assertEquals(1, proposals().size)
             assertEquals(proposals(), anchor.withdrawn(type, id))
             assertEquals(emptyList(), anchor.pending(type, id))
+            assertEquals(0, backend.transactionsCommitted)
+        }
+
+    @Test
+    fun `a propose cancelled by its caller is still withdrawn, and the cancellation propagates`() =
+        runBlocking {
+            val proposing = CompletableDeferred<Unit>()
+            anchor.onCall = { name ->
+                when (name) {
+                    "propose" -> {
+                        proposing.complete(Unit)
+                        awaitCancellation()
+                    }
+                    "withdraw" -> {
+                        // An anchor that checks for cancellation, as a real network call would.
+                        yield()
+                        currentCoroutineContext().ensureActive()
+                    }
+                }
+            }
+            val handling = async { orders.handle(id, PlaceOrder("book")) }
+            proposing.await()
+
+            handling.cancel()
+
+            assertFailsWith<CancellationException> { handling.await() }
+            assertEquals(listOf(1L), anchor.calls.filter { it.name == "withdraw" }.map { it.head!!.sequence })
             assertEquals(0, backend.transactionsCommitted)
         }
 

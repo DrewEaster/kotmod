@@ -882,8 +882,10 @@ An implementation has to meet these requirements; kotmod's guarantees rest on th
    the confirmed head is already at or past the proposal's sequence (the manager treats that as a conflict and
    retries the command). Any other failure is any other exception: the command fails and nothing is written.
 3. **Pending proposals are kept.** A proposal is never evicted or replaced, except by a confirm at or past its
-   sequence or by a withdraw of that exact head. Several can be pending for one sequence, because a writer that lost a race leaves its proposal
-   behind. If you bound how many you keep and reach the bound, refuse the new proposal with an exception.
+   sequence or by a withdraw of that exact head. Several can be pending for one sequence: writers racing for it each
+   propose before they commit, and a loser's proposal stays pending until its withdraw (or the winner's confirm)
+   drops it, or for good if its withdraw fails. If you bound how many you keep and reach the bound, refuse the new
+   proposal with an exception.
 4. **`confirm` is monotonic and idempotent**, and only makes a proposed (pending) head the confirmed one. At or
    before the confirmed head it is a no-op, apart from dropping the pending proposals at or before it. Never move
    the confirmed head backwards.
