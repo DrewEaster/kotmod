@@ -121,7 +121,7 @@ That shrinks the window from "until someone next looks" to about a minute.
 
 After that, every future propose at `n` is refused (`TOO_MANY_PENDING`), so nothing can ever commit at `n`. The prescription can take no more holds or dispenses until the team corrects the stream.
 
-*Recommendation (founder):* drop the per-sequence limit. Each pending row then costs only storage, and only a failed command creates one. The signer can alert when a sequence gathers more than 8. Expiring old proposals instead would bring back a race: a write that stalled past the expiry would commit with no proposal, and readers would raise a false alarm.
+*Decided (founder, 4 Dec 2026):* drop the per-sequence limit. Each pending row then costs only storage, and only a failed command creates one. The signer can alert when a sequence gathers more than 8. Expiring old proposals instead would bring back a race: a write that stalled past the expiry would commit with no proposal, and readers would raise a false alarm.
 
 **G3. Build 5's unanchored state changes will be refused.** kotmod 0.5.0 refuses any command that changes the state's fingerprint without raising an anchored event (the fix for the critical finding). Build 5's decision 7 leaves these unanchored:
 - `PrescriptionCreated`;
@@ -131,7 +131,7 @@ After that, every future propose at `n` is refused (`TOO_MANY_PENDING`), so noth
 
 Creation always changes the state. A creating command will therefore fail unless it also raises an anchored event in the same command, such as the first `CodeIssued`. The other two fail if they change what the state keeps.
 
-Build 5 must either raise an anchored event in those commands, or anchor those events. Its decision 12 ("creation isn't anchored") was written before this rule existed.
+Build 5 must either raise an anchored event in those commands, or anchor those events. Its decision 12 ("creation isn't anchored") was written before this rule existed. *Decided (my call, founder accepted 4 Dec 2026):* the creating command raises an anchored event (the first `CodeIssued`) or the event is anchored.
 
 **`PrescriptionChecked` is fine.** Build 5 already takes checks out of the state (its test: "a check changes nothing the state keeps"), so a plain check never needs the signer.
 
@@ -139,4 +139,4 @@ Build 5 must either raise an anchored event in those commands, or anchor those e
 
 If the database had been wound back, `Stale` would let the write commit a different event at `n`. The next read would then catch it as `ANCHOR_LINK_MISMATCH`, which is a correct alarm.
 
-*Recommendation (my call):* keep it simple and match the contract. `SignerAnchor` maps `Stale` to `ChainHeadMovedException`.
+*Decided (my call, founder accepted 4 Dec 2026):* keep it simple and match the contract. `SignerAnchor` maps `Stale` to `ChainHeadMovedException`.
